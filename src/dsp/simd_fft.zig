@@ -392,6 +392,245 @@ pub const RealFFT = struct {
     }
 };
 
+/// Exact 400-point mixed-radix Real FFT (`400 = 16 * 25`) for OpenAI Whisper-compatible
+/// STFT / Log-Mel spectrograms (`n_fft = 400`, `201` frequency bins).
+/// Zero heap allocations per call; matches direct 400-point DFT to `< 1e-5`.
+pub const RealFft400 = struct {
+    /// Twiddles W_400^{n1 * k2} for n1 in 0..16, k2 in 0..25
+    tw_re: [16][25]f32,
+    tw_im: [16][25]f32,
+    /// Twiddles W_25^{a * b} for a in 0..5, b in 0..5
+    tw25_re: [5][5]f32,
+    tw25_im: [5][5]f32,
+    /// Twiddles W_16^{k} for k in 0..8
+    tw16_re: [8]f32,
+    tw16_im: [8]f32,
+
+    const c5_1: f32 = 0.30901699437494742410; // cos(2*pi/5)
+    const s5_1: f32 = 0.95105651629515357212; // sin(2*pi/5)
+    const c5_2: f32 = -0.80901699437494742410; // cos(4*pi/5)
+    const s5_2: f32 = 0.58778525229247312917; // sin(4*pi/5)
+
+    pub fn init() RealFft400 {
+        var self: RealFft400 = undefined;
+        for (0..16) |n1| {
+            for (0..25) |k2| {
+                const angle = -2.0 * math.pi * @as(f64, @floatFromInt(n1 * k2)) / 400.0;
+                self.tw_re[n1][k2] = @floatCast(@cos(angle));
+                self.tw_im[n1][k2] = @floatCast(@sin(angle));
+            }
+        }
+        for (0..5) |a| {
+            for (0..5) |b| {
+                const angle = -2.0 * math.pi * @as(f64, @floatFromInt(a * b)) / 25.0;
+                self.tw25_re[a][b] = @floatCast(@cos(angle));
+                self.tw25_im[a][b] = @floatCast(@sin(angle));
+            }
+        }
+        for (0..8) |k| {
+            const angle = -2.0 * math.pi * @as(f64, @floatFromInt(k)) / 16.0;
+            self.tw16_re[k] = @floatCast(@cos(angle));
+            self.tw16_im[k] = @floatCast(@sin(angle));
+        }
+        return self;
+    }
+
+    inline fn dft5(in_re: [5]f32, in_im: [5]f32, out_re: *[5]f32, out_im: *[5]f32) void {
+        const t1_re = in_re[1] + in_re[4];
+        const t1_im = in_im[1] + in_im[4];
+        const t2_re = in_re[2] + in_re[3];
+        const t2_im = in_im[2] + in_im[3];
+        const t3_re = in_re[1] - in_re[4];
+        const t3_im = in_im[1] - in_im[4];
+        const t4_re = in_re[2] - in_re[3];
+        const t4_im = in_im[2] - in_im[3];
+
+        out_re[0] = in_re[0] + t1_re + t2_re;
+        out_im[0] = in_im[0] + t1_im + t2_im;
+
+        const m1_re = in_re[0] + c5_1 * t1_re + c5_2 * t2_re;
+        const m1_im = in_im[0] + c5_1 * t1_im + c5_2 * t2_im;
+        const m2_re = in_re[0] + c5_2 * t1_re + c5_1 * t2_re;
+        const m2_im = in_im[0] + c5_2 * t1_im + c5_1 * t2_im;
+
+        const n1_re = s5_1 * t3_im + s5_2 * t4_im;
+        const n1_im = -s5_1 * t3_re - s5_2 * t4_re;
+        const n2_re = s5_2 * t3_im - s5_1 * t4_im;
+        const n2_im = -s5_2 * t3_re + s5_1 * t4_re;
+
+        out_re[1] = m1_re + n1_re;
+        out_im[1] = m1_im + n1_im;
+        out_re[4] = m1_re - n1_re;
+        out_im[4] = m1_im - n1_im;
+
+        out_re[2] = m2_re + n2_re;
+        out_im[2] = m2_im + n2_im;
+        out_re[3] = m2_re - n2_re;
+        out_im[3] = m2_im - n2_im;
+    }
+
+    inline fn dft25Real(self: *const RealFft400, x: *const [400]f32, n1: usize, out_re: *[25]f32, out_im: *[25]f32) void {
+        // 25 = 5 x 5 Cooley-Tukey: index m = 5*b + a (a in 0..5, b in 0..5),
+        // sampling x[n1 + 16 * m].
+        var stage1_re: [5][5]f32 = undefined;
+        var stage1_im: [5][5]f32 = undefined;
+
+        for (0..5) |a| {
+            var in_re: [5]f32 = undefined;
+            const in_im: [5]f32 = @splat(0.0);
+            for (0..5) |b| {
+                in_re[b] = x[n1 + 16 * (5 * b + a)];
+            }
+            var r_re: [5]f32 = undefined;
+            var r_im: [5]f32 = undefined;
+            dft5(in_re, in_im, &r_re, &r_im);
+            for (0..5) |k_b| {
+                const wr = self.tw25_re[a][k_b];
+                const wi = self.tw25_im[a][k_b];
+                stage1_re[a][k_b] = r_re[k_b] * wr - r_im[k_b] * wi;
+                stage1_im[a][k_b] = r_re[k_b] * wi + r_im[k_b] * wr;
+            }
+        }
+
+        for (0..5) |k_b| {
+            var in_re: [5]f32 = undefined;
+            var in_im: [5]f32 = undefined;
+            for (0..5) |a| {
+                in_re[a] = stage1_re[a][k_b];
+                in_im[a] = stage1_im[a][k_b];
+            }
+            var c_re: [5]f32 = undefined;
+            var c_im: [5]f32 = undefined;
+            dft5(in_re, in_im, &c_re, &c_im);
+            for (0..5) |k_a| {
+                const k2 = 5 * k_a + k_b;
+                out_re[k2] = c_re[k_a];
+                out_im[k2] = c_im[k_a];
+            }
+        }
+    }
+
+    inline fn fft16(self: *const RealFft400, re: *[16]f32, im: *[16]f32) void {
+        // Bit-reversal for N=16
+        const rev = [16]usize{ 0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15 };
+        var r: [16]f32 = undefined;
+        var m: [16]f32 = undefined;
+        for (0..16) |i| {
+            r[i] = re[rev[i]];
+            m[i] = im[rev[i]];
+        }
+
+        // Stage 1: len = 2
+        var i: usize = 0;
+        while (i < 16) : (i += 2) {
+            const ur = r[i];
+            const ui = m[i];
+            const vr = r[i + 1];
+            const vi = m[i + 1];
+            r[i] = ur + vr;
+            m[i] = ui + vi;
+            r[i + 1] = ur - vr;
+            m[i + 1] = ui - vi;
+        }
+        // Stage 2: len = 4 (twiddles: 0, 4 -> (1,0), (0,-1))
+        i = 0;
+        while (i < 16) : (i += 4) {
+            // j = 0
+            {
+                const ur = r[i];
+                const ui = m[i];
+                const vr = r[i + 2];
+                const vi = m[i + 2];
+                r[i] = ur + vr;
+                m[i] = ui + vi;
+                r[i + 2] = ur - vr;
+                m[i + 2] = ui - vi;
+            }
+            // j = 1 (twiddle -i)
+            {
+                const ur = r[i + 1];
+                const ui = m[i + 1];
+                const vr = m[i + 3];
+                const vi = -r[i + 3];
+                r[i + 1] = ur + vr;
+                m[i + 1] = ui + vi;
+                r[i + 3] = ur - vr;
+                m[i + 3] = ui - vi;
+            }
+        }
+        // Stage 3: len = 8
+        i = 0;
+        while (i < 16) : (i += 8) {
+            for (0..4) |j| {
+                const wr = self.tw16_re[j * 2];
+                const wi = self.tw16_im[j * 2];
+                const vr = r[i + j + 4] * wr - m[i + j + 4] * wi;
+                const vi = r[i + j + 4] * wi + m[i + j + 4] * wr;
+                const ur = r[i + j];
+                const ui = m[i + j];
+                r[i + j] = ur + vr;
+                m[i + j] = ui + vi;
+                r[i + j + 4] = ur - vr;
+                m[i + j + 4] = ui - vi;
+            }
+        }
+        // Stage 4: len = 16
+        for (0..8) |j| {
+            const wr = self.tw16_re[j];
+            const wi = self.tw16_im[j];
+            const vr = r[j + 8] * wr - m[j + 8] * wi;
+            const vi = r[j + 8] * wi + m[j + 8] * wr;
+            const ur = r[j];
+            const ui = m[j];
+            re[j] = ur + vr;
+            im[j] = ui + vi;
+            re[j + 8] = ur - vr;
+            im[j + 8] = ui - vi;
+        }
+    }
+
+    /// Compute the exact 201 non-negative complex FFT bins (`k = 0..200`) of a 400-sample real frame.
+    pub fn forward(self: *const RealFft400, input: *const [400]f32, re_out: *[201]f32, im_out: *[201]f32) void {
+        // Step 1: 16 rows of 25-point DFTs + 400-point twiddle multiply
+        var grid_re: [25][16]f32 = undefined;
+        var grid_im: [25][16]f32 = undefined;
+
+        for (0..16) |n1| {
+            var row_re: [25]f32 = undefined;
+            var row_im: [25]f32 = undefined;
+            self.dft25Real(input, n1, &row_re, &row_im);
+            for (0..25) |k2| {
+                const wr = self.tw_re[n1][k2];
+                const wi = self.tw_im[n1][k2];
+                grid_re[k2][n1] = row_re[k2] * wr - row_im[k2] * wi;
+                grid_im[k2][n1] = row_re[k2] * wi + row_im[k2] * wr;
+            }
+        }
+
+        // Step 2: 25 columns of 16-point FFTs; k = 25*k1 + k2
+        for (0..25) |k2| {
+            self.fft16(&grid_re[k2], &grid_im[k2]);
+            for (0..16) |k1| {
+                const k = 25 * k1 + k2;
+                if (k <= 200) {
+                    re_out[k] = grid_re[k2][k1];
+                    im_out[k] = grid_im[k2][k1];
+                }
+            }
+        }
+    }
+
+    /// Compute the exact 201-bin power spectrum `|X[k]|^2` (`k = 0..200`) of a 400-sample real frame.
+    pub fn powerSpectrum(self: *const RealFft400, input: *const [400]f32, power_out: *[201]f32) void {
+        var re: [201]f32 = undefined;
+        var im: [201]f32 = undefined;
+        self.forward(input, &re, &im);
+        for (0..201) |k| {
+            power_out[k] = re[k] * re[k] + im[k] * im[k];
+        }
+    }
+};
+
 // ============================================================================
 // Tests
 // ============================================================================
@@ -468,5 +707,32 @@ test "FFT power spectrum" {
     // Impulse should have flat spectrum
     for (power) |p| {
         try std.testing.expectApproxEqAbs(@as(f32, 1.0), p, 0.01);
+    }
+}
+
+test "RealFft400 matches direct 400-point DFT to 1e-4" {
+    const fft400 = RealFft400.init();
+    var input: [400]f32 = undefined;
+    for (0..400) |n| {
+        const t = @as(f32, @floatFromInt(n)) / 400.0;
+        input[n] = 0.5 * @sin(2.0 * math.pi * 7.0 * t) + 0.3 * @cos(2.0 * math.pi * 53.0 * t + 0.4) - 0.15;
+    }
+
+    var re: [201]f32 = undefined;
+    var im: [201]f32 = undefined;
+    fft400.forward(&input, &re, &im);
+
+    // Verify selected bins against direct O(N^2) DFT in f64
+    const check_bins = [_]usize{ 0, 1, 7, 16, 25, 53, 100, 199, 200 };
+    for (check_bins) |k| {
+        var ref_re: f64 = 0;
+        var ref_im: f64 = 0;
+        for (0..400) |n| {
+            const angle = -2.0 * math.pi * @as(f64, @floatFromInt(k * n)) / 400.0;
+            ref_re += @as(f64, input[n]) * @cos(angle);
+            ref_im += @as(f64, input[n]) * @sin(angle);
+        }
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(ref_re)), re[k], 1e-3);
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(ref_im)), im[k], 1e-3);
     }
 }

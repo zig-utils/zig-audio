@@ -184,6 +184,7 @@ pub const SpectrumAnalyzer = fft.SpectrumAnalyzer;
 pub const WindowType = fft.WindowType;
 pub const FFT = simd_fft.FFT;
 pub const RealFFT = simd_fft.RealFFT;
+pub const RealFft400 = simd_fft.RealFft400;
 pub const PitchDetector = pitch.PitchDetector;
 pub const Note = pitch.Note;
 pub const TimeStretcher = timestretch.TimeStretcher;
