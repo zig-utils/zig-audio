@@ -410,7 +410,10 @@ pub const Audio = struct {
             .mp3 => loadMp3Info(allocator, data),
             .flac => loadFlacInfo(allocator, data),
             .ogg => loadOggInfo(allocator, data),
-            .aac, .m4a => loadAacInfo(allocator, data),
+            .opus => loadOpus(allocator, data),
+            .aac => loadAacInfo(allocator, data),
+            .m4a, .alac => loadM4a(allocator, data),
+            .webm => loadWebm(allocator, data),
             else => AudioError.UnsupportedFormat,
         };
     }
@@ -466,16 +469,29 @@ pub const Audio = struct {
     }
 
     fn loadMp3Info(allocator: std.mem.Allocator, data: []const u8) !Self {
-        var reader = try Mp3Reader.fromMemory(allocator, data);
-        defer reader.deinit();
+        var frames: std.ArrayList(AudioFrame) = .empty;
+        errdefer {
+            for (frames.items) |*f| f.deinit();
+            frames.deinit(allocator);
+        }
 
-        // MP3 decoding not implemented - return info only
+        var decoded = try codecs.mp3.decodeAll(allocator, data);
+        errdefer decoded.deinit();
+        try frames.append(allocator, decoded);
+
+        var meta: ?Metadata = null;
+        if (Mp3Reader.fromMemory(allocator, data)) |r| {
+            var reader = r;
+            defer reader.deinit();
+            meta = reader.getMetadata();
+        } else |_| {}
+
         return Self{
-            .frames = .empty,
-            .sample_rate = reader.getSampleRate(),
-            .channels = reader.getChannels(),
-            .format = .s16le,
-            .metadata = reader.getMetadata(),
+            .frames = frames,
+            .sample_rate = decoded.sample_rate,
+            .channels = decoded.channels,
+            .format = decoded.format,
+            .metadata = meta,
             .allocator = allocator,
         };
     }
@@ -505,27 +521,115 @@ pub const Audio = struct {
     }
 
     fn loadOggInfo(allocator: std.mem.Allocator, data: []const u8) !Self {
-        var reader = try OggReader.fromMemory(allocator, data);
-        defer reader.deinit();
+        var frames: std.ArrayList(AudioFrame) = .empty;
+        errdefer {
+            for (frames.items) |*f| f.deinit();
+            frames.deinit(allocator);
+        }
+
+        var decoded = try codecs.vorbis.decodeOgg(allocator, data);
+        errdefer decoded.deinit();
+        try frames.append(allocator, decoded);
 
         return Self{
-            .frames = .empty,
-            .sample_rate = reader.getSampleRate(),
-            .channels = reader.getChannels(),
-            .format = .f32le,
-            .metadata = reader.getMetadata(),
+            .frames = frames,
+            .sample_rate = decoded.sample_rate,
+            .channels = decoded.channels,
+            .format = decoded.format,
+            .metadata = null,
+            .allocator = allocator,
+        };
+    }
+
+    fn loadOpus(allocator: std.mem.Allocator, data: []const u8) !Self {
+        var frames: std.ArrayList(AudioFrame) = .empty;
+        errdefer {
+            for (frames.items) |*f| f.deinit();
+            frames.deinit(allocator);
+        }
+
+        var decoded = try codecs.opus.decodeOggOpus(allocator, data);
+        errdefer decoded.deinit();
+        try frames.append(allocator, decoded);
+
+        return Self{
+            .frames = frames,
+            .sample_rate = decoded.sample_rate,
+            .channels = decoded.channels,
+            .format = decoded.format,
+            .metadata = null,
             .allocator = allocator,
         };
     }
 
     fn loadAacInfo(allocator: std.mem.Allocator, data: []const u8) !Self {
-        const reader = try AacReader.fromMemory(allocator, data);
+        var frames: std.ArrayList(AudioFrame) = .empty;
+        errdefer {
+            for (frames.items) |*f| f.deinit();
+            frames.deinit(allocator);
+        }
+
+        var decoded = try codecs.aac.decodeAdts(allocator, data);
+        errdefer decoded.deinit();
+        try frames.append(allocator, decoded);
 
         return Self{
-            .frames = .empty,
-            .sample_rate = reader.getSampleRate(),
-            .channels = reader.getChannels(),
-            .format = .f32le,
+            .frames = frames,
+            .sample_rate = decoded.sample_rate,
+            .channels = decoded.channels,
+            .format = decoded.format,
+            .metadata = null,
+            .allocator = allocator,
+        };
+    }
+
+    fn loadM4a(allocator: std.mem.Allocator, data: []const u8) !Self {
+        var frames: std.ArrayList(AudioFrame) = .empty;
+        errdefer {
+            for (frames.items) |*f| f.deinit();
+            frames.deinit(allocator);
+        }
+
+        var decoded = try codecs.aac.decodeM4a(allocator, data);
+        errdefer decoded.deinit();
+        try frames.append(allocator, decoded);
+
+        return Self{
+            .frames = frames,
+            .sample_rate = decoded.sample_rate,
+            .channels = decoded.channels,
+            .format = decoded.format,
+            .metadata = null,
+            .allocator = allocator,
+        };
+    }
+
+    fn loadWebm(allocator: std.mem.Allocator, data: []const u8) !Self {
+        var reader = try MatroskaReader.fromMemory(allocator, data);
+        defer reader.deinit();
+
+        const pkts = try matroska.extractBlocks(allocator, data, reader.cluster_offset);
+        defer allocator.free(pkts);
+        if (pkts.len == 0) return AudioError.InvalidFormat;
+
+        var frames: std.ArrayList(AudioFrame) = .empty;
+        errdefer {
+            for (frames.items) |*f| f.deinit();
+            frames.deinit(allocator);
+        }
+
+        var decoded = switch (reader.codec) {
+            .opus => try codecs.opus.decodePackets(allocator, reader.channels, 312, pkts),
+            else => return AudioError.UnsupportedFormat,
+        };
+        errdefer decoded.deinit();
+        try frames.append(allocator, decoded);
+
+        return Self{
+            .frames = frames,
+            .sample_rate = decoded.sample_rate,
+            .channels = decoded.channels,
+            .format = decoded.format,
             .metadata = null,
             .allocator = allocator,
         };

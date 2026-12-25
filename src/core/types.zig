@@ -19,6 +19,7 @@ pub const AudioFormat = enum {
     opus, // Opus Interactive Audio Codec
     wma, // Windows Media Audio
     alac, // Apple Lossless Audio Codec
+    webm, // WebM / Matroska Audio
     unknown,
 
     pub fn fromExtension(ext: []const u8) AudioFormat {
@@ -27,24 +28,30 @@ pub const AudioFormat = enum {
         if (std.mem.eql(u8, ext, ".flac")) return .flac;
         if (std.mem.eql(u8, ext, ".ogg") or std.mem.eql(u8, ext, ".oga")) return .ogg;
         if (std.mem.eql(u8, ext, ".aac")) return .aac;
-        if (std.mem.eql(u8, ext, ".m4a")) return .m4a;
+        if (std.mem.eql(u8, ext, ".m4a") or std.mem.eql(u8, ext, ".mp4")) return .m4a;
         if (std.mem.eql(u8, ext, ".aiff") or std.mem.eql(u8, ext, ".aif")) return .aiff;
         if (std.mem.eql(u8, ext, ".opus")) return .opus;
         if (std.mem.eql(u8, ext, ".wma")) return .wma;
         if (std.mem.eql(u8, ext, ".alac")) return .alac;
+        if (std.mem.eql(u8, ext, ".webm") or std.mem.eql(u8, ext, ".mka") or std.mem.eql(u8, ext, ".mkv")) return .webm;
         return .unknown;
     }
 
     pub fn fromMagicBytes(data: []const u8) AudioFormat {
         if (data.len < 4) return .unknown;
 
-        // WAV: RIFF....WAVE
-        if (data.len >= 12 and std.mem.eql(u8, data[0..4], "RIFF") and std.mem.eql(u8, data[8..12], "WAVE")) {
+        // WAV / RF64: RIFF....WAVE or RF64....WAVE
+        if (data.len >= 12 and
+            (std.mem.eql(u8, data[0..4], "RIFF") or std.mem.eql(u8, data[0..4], "RF64")) and
+            std.mem.eql(u8, data[8..12], "WAVE"))
+        {
             return .wav;
         }
 
-        // AIFF: FORM....AIFF
-        if (data.len >= 12 and std.mem.eql(u8, data[0..4], "FORM") and std.mem.eql(u8, data[8..12], "AIFF")) {
+        // AIFF: FORM....AIFF or AIFC
+        if (data.len >= 12 and std.mem.eql(u8, data[0..4], "FORM") and
+            (std.mem.eql(u8, data[8..12], "AIFF") or std.mem.eql(u8, data[8..12], "AIFC")))
+        {
             return .aiff;
         }
 
@@ -53,36 +60,36 @@ pub const AudioFormat = enum {
             return .flac;
         }
 
-        // Ogg: OggS
+        // Ogg: OggS (distinguish Ogg Opus vs Ogg Vorbis)
         if (std.mem.eql(u8, data[0..4], "OggS")) {
+            const probe = data[0..@min(data.len, 96)];
+            if (std.mem.indexOf(u8, probe, "OpusHead") != null) return .opus;
             return .ogg;
         }
 
-        // MP3: ID3 tag or frame sync
+        // WebM / Matroska: EBML magic 0x1A 0x45 0xDF 0xA3
+        if (data[0] == 0x1A and data[1] == 0x45 and data[2] == 0xDF and data[3] == 0xA3) {
+            return .webm;
+        }
+
+        // MP4 / M4A: ftyp box
+        if (data.len >= 8 and std.mem.eql(u8, data[4..8], "ftyp")) {
+            return .m4a;
+        }
+
+        // MP3: ID3v2 tag
         if (data.len >= 3 and std.mem.eql(u8, data[0..3], "ID3")) {
             return .mp3;
         }
-        // MP3 frame sync: 0xFF 0xFB, 0xFF 0xFA, 0xFF 0xF3, 0xFF 0xF2
-        if (data.len >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0) {
+
+        // AAC ADTS header: 12-bit sync 0xFFF and layer bits (bits 1..2) == 0b00
+        if (data.len >= 2 and data[0] == 0xFF and (data[1] & 0xF6) == 0xF0) {
+            return .aac;
+        }
+
+        // MP3 frame sync: 11-bit sync 0xFFE and valid layer bits != 0
+        if (data.len >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0 and (data[1] & 0x06) != 0) {
             return .mp3;
-        }
-
-        // M4A/AAC: ftyp box
-        if (data.len >= 8 and std.mem.eql(u8, data[4..8], "ftyp")) {
-            if (data.len >= 12) {
-                if (std.mem.eql(u8, data[8..12], "M4A ") or
-                    std.mem.eql(u8, data[8..12], "mp42") or
-                    std.mem.eql(u8, data[8..12], "isom"))
-                {
-                    return .m4a;
-                }
-            }
-            return .aac;
-        }
-
-        // AAC ADTS header
-        if (data.len >= 2 and data[0] == 0xFF and (data[1] & 0xF0) == 0xF0) {
-            return .aac;
         }
 
         // WMA/ASF: ASF header GUID (30 26 B2 75 8E 66 CF 11 A6 D9 00 AA 00 62 CE 6C)
@@ -111,6 +118,7 @@ pub const AudioFormat = enum {
             .opus => "audio/opus",
             .wma => "audio/x-ms-wma",
             .alac => "audio/mp4",
+            .webm => "audio/webm",
             .unknown => "application/octet-stream",
         };
     }
@@ -127,6 +135,7 @@ pub const AudioFormat = enum {
             .opus => ".opus",
             .wma => ".wma",
             .alac => ".alac",
+            .webm => ".webm",
             .unknown => "",
         };
     }

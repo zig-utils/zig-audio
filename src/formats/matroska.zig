@@ -143,7 +143,7 @@ pub const MatroskaReader = struct {
         const size: u8 = @intCast(@clz(first) + 1);
         if (self.pos + size > self.data.len) return null;
 
-        var value: u64 = first & ((@as(u8, 0xFF) >> @intCast(size)));
+        var value: u64 = if (size >= 8) 0 else first & (@as(u8, 0xFF) >> @intCast(size));
         for (1..size) |i| {
             value = (value << 8) | self.data[self.pos + i];
         }
@@ -368,6 +368,73 @@ pub const MatroskaReader = struct {
         return self.is_webm;
     }
 };
+
+/// Extract raw audio packet slices from Matroska/WebM Cluster SimpleBlock (0xA3) & Block (0xA1) elements.
+pub fn extractBlocks(allocator: Allocator, data: []const u8, start_offset: u64) ![]const []const u8 {
+    var pkts: std.ArrayList([]const u8) = .empty;
+    errdefer pkts.deinit(allocator);
+
+    var pos: usize = @intCast(@min(start_offset, data.len));
+    while (pos < data.len) {
+        const id_r = readEbmlId(data, pos) orelse break;
+        pos = id_r.next;
+        const sz_r = readEbmlSize(data, pos) orelse break;
+        pos = sz_r.next;
+
+        // Descend into Segment (0x18538067), Cluster (0x1F43B675), and BlockGroup (0xA0)
+        if (id_r.val == SEGMENT_ID or id_r.val == CLUSTER_ID or id_r.val == 0xA0) {
+            continue;
+        }
+        const elem_len: usize = if (sz_r.unknown) data.len - pos else @min(@as(usize, @intCast(sz_r.val)), data.len - pos);
+        const elem = data[pos .. pos + elem_len];
+        pos += elem_len;
+
+        // SimpleBlock (0xA3) or Block (0xA1): track_vint + i16 timecode + u8 flags + packet payload
+        if ((id_r.val == 0xA3 or id_r.val == 0xA1) and elem.len > 4) {
+            const trk = readEbmlSize(elem, 0) orelse continue;
+            const hdr_end = trk.next + 3; // 2-byte timecode + 1-byte flags
+            if (hdr_end < elem.len) {
+                const flags = elem[trk.next + 2];
+                const lacing = (flags >> 1) & 0x03;
+                if (lacing == 0) {
+                    try pkts.append(allocator, elem[hdr_end..]);
+                }
+            }
+        }
+    }
+    return pkts.toOwnedSlice(allocator);
+}
+
+fn readEbmlId(data: []const u8, start: usize) ?struct { val: u32, next: usize } {
+    if (start >= data.len) return null;
+    const first = data[start];
+    if (first == 0) return null;
+    var width: usize = 1;
+    var mask: u8 = 0x80;
+    while (width <= 4 and (first & mask) == 0) : (width += 1) mask >>= 1;
+    if (width > 4 or start + width > data.len) return null;
+    var val: u32 = 0;
+    for (0..width) |i| val = (val << 8) | data[start + i];
+    return .{ .val = val, .next = start + width };
+}
+
+fn readEbmlSize(data: []const u8, start: usize) ?struct { val: u64, unknown: bool, next: usize } {
+    if (start >= data.len) return null;
+    const first = data[start];
+    if (first == 0) return null;
+    var width: usize = 1;
+    var mask: u8 = 0x80;
+    while (width <= 8 and (first & mask) == 0) : (width += 1) mask >>= 1;
+    if (width > 8 or start + width > data.len) return null;
+    var val: u64 = first & (mask - 1);
+    var all_ones = (val == (mask - 1));
+    for (1..width) |i| {
+        const b = data[start + i];
+        if (b != 0xFF) all_ones = false;
+        val = (val << 8) | b;
+    }
+    return .{ .val = val, .unknown = all_ones, .next = start + width };
+}
 
 /// Detect if data is Matroska/WebM format
 pub fn isMatroska(data: []const u8) bool {
