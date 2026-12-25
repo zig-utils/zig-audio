@@ -536,17 +536,399 @@ pub fn isFlac(data: []const u8) bool {
     return std.mem.eql(u8, data[0..4], "fLaC");
 }
 
-/// Decode FLAC from memory
-/// Note: Full FLAC decoding requires implementing LPC, Rice coding, etc.
+/// Full pure-Zig FLAC bitstream reader (MSB-first).
+const BitReader = struct {
+    data: []const u8,
+    byte_pos: usize = 0,
+    bit_pos: u4 = 0, // 0..7, next bit to read from MSB
+
+    fn remainingBits(self: *const BitReader) usize {
+        if (self.byte_pos >= self.data.len) return 0;
+        return (self.data.len - self.byte_pos) * 8 - @as(usize, self.bit_pos);
+    }
+
+    fn alignToByte(self: *BitReader) void {
+        if (self.bit_pos != 0) {
+            self.bit_pos = 0;
+            self.byte_pos += 1;
+        }
+    }
+
+    fn readByte(self: *BitReader) !u8 {
+        self.alignToByte();
+        if (self.byte_pos >= self.data.len) return AudioError.TruncatedData;
+        const b = self.data[self.byte_pos];
+        self.byte_pos += 1;
+        return b;
+    }
+
+    fn readBits(self: *BitReader, n: u6) !u64 {
+        if (n == 0) return 0;
+        if (n > 57) return AudioError.InvalidFrameData;
+        var out: u64 = 0;
+        var left: u6 = n;
+        while (left > 0) {
+            if (self.byte_pos >= self.data.len) return AudioError.TruncatedData;
+            const avail: u6 = @intCast(8 - @as(u8, self.bit_pos));
+            const take: u6 = @min(left, avail);
+            const shift: u3 = @intCast(avail - take);
+            const mask: u8 = if (take == 8) 0xFF else (@as(u8, 1) << @intCast(take)) - 1;
+            const bits: u8 = (self.data[self.byte_pos] >> shift) & mask;
+            out = (out << take) | bits;
+            left -= take;
+            self.bit_pos += @intCast(take);
+            if (self.bit_pos >= 8) {
+                self.bit_pos = 0;
+                self.byte_pos += 1;
+            }
+        }
+        return out;
+    }
+
+    fn readSignedBits(self: *BitReader, n: u6) !i64 {
+        if (n == 0) return 0;
+        const raw = try self.readBits(n);
+        const sign_bit = @as(u64, 1) << @intCast(n - 1);
+        if ((raw & sign_bit) != 0) {
+            const ext_mask = ~((@as(u64, 1) << @intCast(n)) - 1);
+            return @bitCast(raw | ext_mask);
+        }
+        return @intCast(raw);
+    }
+
+    fn readUnaryZeros(self: *BitReader) !u32 {
+        var count: u32 = 0;
+        while (true) {
+            if (self.byte_pos >= self.data.len) return AudioError.TruncatedData;
+            const b = self.data[self.byte_pos];
+            const shift: u3 = @intCast(7 - self.bit_pos);
+            const bit = (b >> shift) & 1;
+            self.bit_pos += 1;
+            if (self.bit_pos >= 8) {
+                self.bit_pos = 0;
+                self.byte_pos += 1;
+            }
+            if (bit == 1) return count;
+            count += 1;
+            if (count > 1_000_000) return AudioError.InvalidFrameData;
+        }
+    }
+
+    fn readUtf8Number(self: *BitReader) !u64 {
+        const first = try self.readByte();
+        if ((first & 0x80) == 0) return first;
+        var extra: u8 = 0;
+        var val: u64 = 0;
+        if ((first & 0xE0) == 0xC0) {
+            extra = 1;
+            val = first & 0x1F;
+        } else if ((first & 0xF0) == 0xE0) {
+            extra = 2;
+            val = first & 0x0F;
+        } else if ((first & 0xF8) == 0xF0) {
+            extra = 3;
+            val = first & 0x07;
+        } else if ((first & 0xFC) == 0xF8) {
+            extra = 4;
+            val = first & 0x03;
+        } else if ((first & 0xFE) == 0xFC) {
+            extra = 5;
+            val = first & 0x01;
+        } else if (first == 0xFE) {
+            extra = 6;
+            val = 0;
+        } else {
+            return AudioError.InvalidFrameData;
+        }
+        for (0..extra) |_| {
+            const c = try self.readByte();
+            if ((c & 0xC0) != 0x80) return AudioError.InvalidFrameData;
+            val = (val << 6) | (c & 0x3F);
+        }
+        return val;
+    }
+};
+
+fn decodeResidual(br: *BitReader, block_size: usize, pred_order: usize, out: []i64) !void {
+    const coding_method = try br.readBits(2);
+    if (coding_method > 1) return AudioError.InvalidFrameData;
+    const param_bits: u6 = if (coding_method == 0) 4 else 5;
+    const escape_code: u64 = if (coding_method == 0) 15 else 31;
+
+    const part_order: u5 = @intCast(try br.readBits(4));
+    const num_partitions: usize = @as(usize, 1) << part_order;
+    if (block_size % num_partitions != 0) return AudioError.InvalidFrameData;
+    const base_samples = block_size / num_partitions;
+
+    var sample_idx: usize = pred_order;
+    for (0..num_partitions) |p| {
+        const count = if (p == 0) blk: {
+            if (base_samples < pred_order) return AudioError.InvalidFrameData;
+            break :blk base_samples - pred_order;
+        } else base_samples;
+
+        const rice_param = try br.readBits(param_bits);
+        if (rice_param == escape_code) {
+            const raw_bits: u6 = @intCast(try br.readBits(5));
+            for (0..count) |_| {
+                if (sample_idx >= block_size) return AudioError.InvalidFrameData;
+                out[sample_idx] = if (raw_bits == 0) 0 else try br.readSignedBits(raw_bits);
+                sample_idx += 1;
+            }
+        } else {
+            const k: u6 = @intCast(rice_param);
+            for (0..count) |_| {
+                if (sample_idx >= block_size) return AudioError.InvalidFrameData;
+                const q = try br.readUnaryZeros();
+                const r = try br.readBits(k);
+                const folded: u64 = (@as(u64, q) << k) | r;
+                // Zigzag unmap: 0 -> 0, 1 -> -1, 2 -> 1, 3 -> -2 ...
+                const signed_val: i64 = @as(i64, @intCast(folded >> 1)) ^ -@as(i64, @intCast(folded & 1));
+                out[sample_idx] = signed_val;
+                sample_idx += 1;
+            }
+        }
+    }
+}
+
+fn decodeSubframe(br: *BitReader, block_size: usize, bps_in: u8, out: []i64) !void {
+    const zero_pad = try br.readBits(1);
+    if (zero_pad != 0) return AudioError.InvalidFrameData;
+    const sf_type = try br.readBits(6);
+    var wasted: u6 = 0;
+    if ((try br.readBits(1)) != 0) {
+        wasted = @intCast(1 + try br.readUnaryZeros());
+        if (wasted >= bps_in) return AudioError.InvalidFrameData;
+    }
+    const bps: u6 = @intCast(bps_in - @as(u8, wasted));
+
+    if (sf_type == 0) {
+        // CONSTANT
+        const val = try br.readSignedBits(bps);
+        @memset(out[0..block_size], val);
+    } else if (sf_type == 1) {
+        // VERBATIM
+        for (0..block_size) |i| {
+            out[i] = try br.readSignedBits(bps);
+        }
+    } else if (sf_type >= 8 and sf_type <= 12) {
+        // FIXED predictor (orders 0..4)
+        const order: usize = @intCast(sf_type - 8);
+        if (order > block_size) return AudioError.InvalidFrameData;
+        for (0..order) |i| {
+            out[i] = try br.readSignedBits(bps);
+        }
+        try decodeResidual(br, block_size, order, out);
+        switch (order) {
+            0 => {},
+            1 => {
+                for (1..block_size) |i| out[i] +%= out[i - 1];
+            },
+            2 => {
+                for (2..block_size) |i| out[i] +%= (2 *% out[i - 1]) -% out[i - 2];
+            },
+            3 => {
+                for (3..block_size) |i| out[i] +%= (3 *% out[i - 1]) -% (3 *% out[i - 2]) +% out[i - 3];
+            },
+            4 => {
+                for (4..block_size) |i| out[i] +%= (4 *% out[i - 1]) -% (6 *% out[i - 2]) +% (4 *% out[i - 3]) -% out[i - 4];
+            },
+            else => unreachable,
+        }
+    } else if (sf_type >= 32 and sf_type <= 63) {
+        // FIR LPC predictor (orders 1..32)
+        const order: usize = @intCast(sf_type - 31);
+        if (order > block_size) return AudioError.InvalidFrameData;
+        for (0..order) |i| {
+            out[i] = try br.readSignedBits(bps);
+        }
+        const qlp_prec_raw = try br.readBits(4);
+        if (qlp_prec_raw == 15) return AudioError.InvalidFrameData;
+        const qlp_prec: u6 = @intCast(qlp_prec_raw + 1);
+        const qlp_shift_raw = try br.readSignedBits(5);
+        if (qlp_shift_raw < 0) return AudioError.InvalidFrameData;
+        const qlp_shift: u6 = @intCast(qlp_shift_raw);
+
+        var coeffs: [32]i64 = undefined;
+        for (0..order) |j| {
+            coeffs[j] = try br.readSignedBits(qlp_prec);
+        }
+        try decodeResidual(br, block_size, order, out);
+        for (order..block_size) |i| {
+            var sum: i64 = 0;
+            for (0..order) |j| {
+                sum +%= coeffs[j] *% out[i - 1 - j];
+            }
+            out[i] +%= (sum >> qlp_shift);
+        }
+    } else {
+        return AudioError.InvalidFrameData;
+    }
+
+    if (wasted > 0) {
+        for (out[0..block_size]) |*s| s.* <<= wasted;
+    }
+}
+
+/// Decode complete FLAC file from memory into interleaved f32le AudioFrame.
 pub fn decode(allocator: std.mem.Allocator, data: []const u8) !AudioFrame {
-    _ = allocator;
-    _ = data;
-    // Full FLAC decoding is complex and requires implementing:
-    // - Rice/Golomb decoding
-    // - LPC prediction
-    // - Fixed prediction
-    // - Stereo decorrelation
-    return AudioError.NotImplemented;
+    var reader = try FlacReader.fromMemory(allocator, data);
+    defer reader.deinit();
+
+    const default_sr = reader.getSampleRate();
+    const default_ch = reader.getChannels();
+    const default_bps = reader.getBitsPerSample();
+    if (default_sr == 0 or default_ch == 0 or default_ch > 8 or default_bps == 0 or default_bps > 32) {
+        return AudioError.InvalidHeader;
+    }
+
+    var br = BitReader{ .data = data, .byte_pos = reader.audio_data_start };
+    var out_samples: std.ArrayList(f32) = .empty;
+    defer out_samples.deinit(allocator);
+
+    const max_bs: usize = @max(@as(usize, reader.stream_info.max_block_size), 4096);
+    if (max_bs > 65536) return AudioError.InvalidHeader;
+    var ch_bufs: [8][]i64 = undefined;
+    var alloc_ch: usize = 0;
+    defer for (0..alloc_ch) |c| allocator.free(ch_bufs[c]);
+    for (0..default_ch) |c| {
+        ch_bufs[c] = try allocator.alloc(i64, 65536);
+        alloc_ch += 1;
+    }
+
+    const scale_denom: f64 = @floatFromInt(@as(u64, 1) << @intCast(default_bps - 1));
+    var total_frames_decoded: u64 = 0;
+
+    while (br.remainingBits() >= 48) {
+        br.alignToByte();
+        if (br.byte_pos + 4 > data.len) break;
+        // Check 14-bit sync code 0x3FFE
+        if (data[br.byte_pos] != 0xFF or (data[br.byte_pos + 1] & 0xFC) != 0xF8) {
+            if (total_frames_decoded > 0) break;
+            return AudioError.SyncLost;
+        }
+
+        const b0 = try br.readByte();
+        const b1 = try br.readByte();
+        const b2 = try br.readByte();
+        const b3 = try br.readByte();
+        _ = b0;
+        _ = b1;
+        const bs_code: u4 = @truncate((b2 >> 4) & 0x0F);
+        const sr_code: u4 = @truncate(b2 & 0x0F);
+        const ch_assign: u4 = @truncate((b3 >> 4) & 0x0F);
+        const bps_code: u3 = @truncate((b3 >> 1) & 0x07);
+        if ((b3 & 1) != 0) return AudioError.InvalidFrameData;
+
+        // UTF-8 coded frame or sample number
+        _ = try br.readUtf8Number();
+
+        // Block size
+        const block_size: usize = switch (bs_code) {
+            0 => return AudioError.InvalidFrameData,
+            1 => 192,
+            2 => 576,
+            3 => 1152,
+            4 => 2304,
+            5 => 4608,
+            6 => @as(usize, try br.readByte()) + 1,
+            7 => blk: {
+                const hi = try br.readByte();
+                const lo = try br.readByte();
+                break :blk ((@as(usize, hi) << 8) | lo) + 1;
+            },
+            8...15 => @as(usize, 256) << @intCast(bs_code - 8),
+        };
+        if (block_size == 0 or block_size > 65536) return AudioError.InvalidFrameData;
+
+        // Sample rate (skip optional trailing header bytes)
+        switch (sr_code) {
+            12 => _ = try br.readByte(),
+            13, 14 => {
+                _ = try br.readByte();
+                _ = try br.readByte();
+            },
+            15 => return AudioError.InvalidFrameData,
+            else => {},
+        }
+
+        // Frame header CRC-8
+        _ = try br.readByte();
+
+        // Bits per sample for this frame
+        const frame_bps: u8 = switch (bps_code) {
+            0 => default_bps,
+            1 => 8,
+            2 => 12,
+            3 => return AudioError.InvalidFrameData,
+            4 => 16,
+            5 => 20,
+            6 => 24,
+            7 => return AudioError.InvalidFrameData,
+        };
+
+        const frame_ch: usize = if (ch_assign <= 7) @as(usize, ch_assign) + 1 else if (ch_assign <= 10) 2 else return AudioError.InvalidFrameData;
+        if (frame_ch != default_ch) return AudioError.InvalidFrameData;
+
+        // Decode subframes (side channel in stereo modes carries +1 bit per sample)
+        for (0..frame_ch) |ch| {
+            var ch_bps = frame_bps;
+            if ((ch_assign == 8 and ch == 1) or
+                (ch_assign == 9 and ch == 0) or
+                (ch_assign == 10 and ch == 1))
+            {
+                ch_bps += 1;
+            }
+            try decodeSubframe(&br, block_size, ch_bps, ch_bufs[ch]);
+        }
+
+        // Stereo decorrelation
+        if (ch_assign == 8) {
+            // Left + Side -> Right = Left - Side
+            for (0..block_size) |i| ch_bufs[1][i] = ch_bufs[0][i] -% ch_bufs[1][i];
+        } else if (ch_assign == 9) {
+            // Side + Right -> Left = Side + Right
+            for (0..block_size) |i| ch_bufs[0][i] = ch_bufs[0][i] +% ch_bufs[1][i];
+        } else if (ch_assign == 10) {
+            // Mid + Side -> M = (M << 1) | (S & 1); L = (M + S) >> 1; R = (M - S) >> 1
+            for (0..block_size) |i| {
+                const s = ch_bufs[1][i];
+                const m = (ch_bufs[0][i] << 1) | (s & 1);
+                ch_bufs[0][i] = (m +% s) >> 1;
+                ch_bufs[1][i] = (m -% s) >> 1;
+            }
+        }
+
+        // Frame footer: zero-pad to byte boundary + 16-bit CRC
+        br.alignToByte();
+        if (br.byte_pos + 2 <= data.len) {
+            br.byte_pos += 2;
+        }
+
+        // Interleave into float32 output
+        try out_samples.ensureUnusedCapacity(allocator, block_size * frame_ch);
+        for (0..block_size) |i| {
+            for (0..frame_ch) |ch| {
+                const v: f32 = @floatCast(@as(f64, @floatFromInt(ch_bufs[ch][i])) / scale_denom);
+                out_samples.appendAssumeCapacity(v);
+            }
+        }
+        total_frames_decoded += block_size;
+    }
+
+    if (total_frames_decoded == 0) return AudioError.InvalidFrameData;
+
+    const raw_bytes = try allocator.alloc(u8, out_samples.items.len * 4);
+    @memcpy(raw_bytes, std.mem.sliceAsBytes(out_samples.items));
+
+    return AudioFrame.initFromData(
+        allocator,
+        raw_bytes,
+        total_frames_decoded,
+        .f32le,
+        default_ch,
+        default_sr,
+    );
 }
 
 /// Encode to FLAC format

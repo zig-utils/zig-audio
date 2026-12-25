@@ -19,9 +19,11 @@ pub const AudioError = err.AudioError;
 // ============================================================================
 
 const RIFF_MAGIC = "RIFF".*;
+const RF64_MAGIC = "RF64".*;
 const WAVE_MAGIC = "WAVE".*;
 const FMT_CHUNK = "fmt ".*;
 const DATA_CHUNK = "data".*;
+const DS64_CHUNK = "ds64".*;
 const FACT_CHUNK = "fact".*;
 const LIST_CHUNK = "LIST".*;
 const INFO_CHUNK = "INFO".*;
@@ -144,8 +146,8 @@ pub const WavReader = struct {
     pub fn fromMemory(allocator: std.mem.Allocator, data: []const u8) !Self {
         if (data.len < 44) return AudioError.TruncatedData;
 
-        // Verify RIFF header
-        if (!std.mem.eql(u8, data[0..4], &RIFF_MAGIC)) {
+        // Verify RIFF or RF64 header
+        if (!std.mem.eql(u8, data[0..4], &RIFF_MAGIC) and !std.mem.eql(u8, data[0..4], &RF64_MAGIC)) {
             return AudioError.InvalidFormat;
         }
 
@@ -199,25 +201,37 @@ pub const WavReader = struct {
     fn parseChunks(self: *Self) !void {
         var found_fmt = false;
         var found_data = false;
+        var ds64_data_size: ?u64 = null;
 
         while (self.pos + 8 <= self.data.len) {
             const chunk_id = self.data[self.pos..][0..4];
             const chunk_size = std.mem.readInt(u32, self.data[self.pos + 4 ..][0..4], .little);
             self.pos += 8;
 
-            if (std.mem.eql(u8, chunk_id, &FMT_CHUNK)) {
+            if (std.mem.eql(u8, chunk_id, &DS64_CHUNK)) {
+                if (chunk_size >= 24 and self.pos + 24 <= self.data.len) {
+                    ds64_data_size = std.mem.readInt(u64, self.data[self.pos + 8 ..][0..8], .little);
+                }
+                const advance: usize = @min(@as(usize, chunk_size), self.data.len - self.pos);
+                self.pos += advance;
+                if (chunk_size % 2 != 0 and self.pos < self.data.len) self.pos += 1;
+            } else if (std.mem.eql(u8, chunk_id, &FMT_CHUNK)) {
                 try self.parseFmtChunk(chunk_size);
                 found_fmt = true;
             } else if (std.mem.eql(u8, chunk_id, &DATA_CHUNK)) {
-                self.header.data_size = chunk_size;
+                const avail = self.data.len - self.pos;
+                const effective_size: usize = if (chunk_size == 0xFFFF_FFFF)
+                    @intCast(@min(ds64_data_size orelse avail, avail))
+                else
+                    @min(@as(usize, chunk_size), avail);
+                self.header.data_size = @intCast(@min(effective_size, std.math.maxInt(u32)));
                 self.header.data_offset = self.pos;
                 found_data = true;
-                break; // Data chunk is typically last
+                break;
             } else {
-                // Skip unknown chunks
+                if (chunk_size > self.data.len - self.pos) break;
                 self.pos += chunk_size;
-                // Align to word boundary
-                if (chunk_size % 2 != 0) self.pos += 1;
+                if (chunk_size % 2 != 0 and self.pos < self.data.len) self.pos += 1;
             }
         }
 
@@ -227,12 +241,12 @@ pub const WavReader = struct {
         // Calculate number of samples
         const bytes_per_sample = self.header.bits_per_sample / 8;
         if (bytes_per_sample > 0 and self.header.channels > 0) {
-            self.header.num_samples = self.header.data_size / (self.header.channels * bytes_per_sample);
+            self.header.num_samples = self.header.data_size / (@as(u64, self.header.channels) * bytes_per_sample);
         }
     }
 
     fn parseFmtChunk(self: *Self, size: u32) !void {
-        if (size < 16) return AudioError.InvalidHeader;
+        if (size < 16 or self.pos + size > self.data.len) return AudioError.InvalidHeader;
 
         self.header.format_code = std.mem.readInt(u16, self.data[self.pos..][0..2], .little);
         self.header.channels = std.mem.readInt(u16, self.data[self.pos + 2 ..][0..2], .little);
@@ -241,8 +255,16 @@ pub const WavReader = struct {
         self.header.block_align = std.mem.readInt(u16, self.data[self.pos + 12 ..][0..2], .little);
         self.header.bits_per_sample = std.mem.readInt(u16, self.data[self.pos + 14 ..][0..2], .little);
 
+        if (self.header.channels == 0 or self.header.sample_rate == 0) return AudioError.InvalidHeader;
+
+        // Resolve WAVE_FORMAT_EXTENSIBLE (0xFFFE) subformat GUID (bytes 24..40 of fmt chunk)
+        if (self.header.format_code == WAVE_FORMAT_EXTENSIBLE and size >= 40) {
+            const sub_format = std.mem.readInt(u16, self.data[self.pos + 24 ..][0..2], .little);
+            self.header.format_code = sub_format;
+        }
+
         self.pos += size;
-        if (size % 2 != 0) self.pos += 1;
+        if (size % 2 != 0 and self.pos < self.data.len) self.pos += 1;
     }
 
     /// Read audio frames

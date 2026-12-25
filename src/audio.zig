@@ -484,11 +484,21 @@ pub const Audio = struct {
         var reader = try FlacReader.fromMemory(allocator, data);
         defer reader.deinit();
 
+        var frames: std.ArrayList(AudioFrame) = .empty;
+        errdefer {
+            for (frames.items) |*f| f.deinit();
+            frames.deinit(allocator);
+        }
+
+        var decoded = try flac.decode(allocator, data);
+        errdefer decoded.deinit();
+        try frames.append(allocator, decoded);
+
         return Self{
-            .frames = .empty,
-            .sample_rate = reader.getSampleRate(),
-            .channels = reader.getChannels(),
-            .format = reader.stream_info.getSampleFormat(),
+            .frames = frames,
+            .sample_rate = decoded.sample_rate,
+            .channels = decoded.channels,
+            .format = decoded.format,
             .metadata = reader.getMetadata(),
             .allocator = allocator,
         };
