@@ -1061,6 +1061,7 @@ const ShortReader = struct {
     interface: std.Io.Reader,
     remaining: []const u8,
     step: usize,
+    cancel_after: ?struct { remaining: usize, flag: *std.atomic.Value(bool) } = null,
 
     fn init(buf: []u8, bytes: []const u8, step: usize) ShortReader {
         return .{ .interface = .{ .buffer = buf, .seek = 0, .end = 0, .vtable = &.{ .stream = stream } }, .remaining = bytes, .step = step };
@@ -1071,6 +1072,9 @@ const ShortReader = struct {
         if (self.remaining.len == 0) return error.EndOfStream;
         const n = try w.write(self.remaining[0..limit.minInt(@min(self.step, self.remaining.len))]);
         self.remaining = self.remaining[n..];
+        if (self.cancel_after) |stop| if (self.remaining.len <= stop.remaining) {
+            stop.flag.store(true, .release);
+        };
         return n;
     }
 };
@@ -1130,12 +1134,13 @@ test "forward-only MP4 reads fast-start tables and fragments and identifies late
             std.mem.writeInt(u32, field, std.mem.readInt(u32, field, .big) + @as(u32, @intCast(movie.len)), .big);
         }
         var source = ShortReader.init(&buf, front, 1);
-        _ = try decodeCompressedReader(a, &source.interface, probe.sink());
+        const no_disk = codecs.aac.Mp4PipeOptions{ .io = std.testing.io, .temp_dir = "not-a-directory/invalid" };
+        _ = try codecs.aac.decodeM4aPipe(a, &source.interface, no_disk, probe.sink());
         try std.testing.expectEqual(owned.totalSamples(), probe.frames);
         if (i == 0) {
             var fragmented = ShortReader.init(&buf, @embedFile("fixtures/tone.fragmented.m4a"), 3);
             probe.frames = 0;
-            _ = try decodeCompressedReader(a, &fragmented.interface, probe.sink());
+            _ = try codecs.aac.decodeM4aPipe(a, &fragmented.interface, no_disk, probe.sink());
             try std.testing.expectEqual(owned.totalSamples(), probe.frames);
         }
     }
@@ -1176,4 +1181,55 @@ test "seekable MP4 reads a trailing index then seeks to individual samples" {
     var probe = BlockProbe{ .expected = owned.frames.items[0].data };
     _ = try codecs.aac.decodeM4aFile(a, &reader, probe.sink());
     try std.testing.expectEqual(owned.totalSamples(), probe.frames);
+}
+
+test "late MP4 replays only saved media and closes scratch on success, errors and cancellation" {
+    const a = std.testing.allocator;
+    const io_context = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io_context, ".", a);
+    defer a.free(path);
+    const decode = codecs.aac.decodeM4aPipe;
+    var buf: [127]u8 = undefined;
+    for ([_][]const u8{
+        @embedFile("fixtures/tone.m4a"),
+        @embedFile("fixtures/tone.alac.m4a"),
+        @embedFile("fixtures/tone.pcm.mov"),
+    }) |bytes| {
+        var owned = try Audio.loadFromMemory(a, bytes);
+        defer owned.deinit();
+        var flag: std.atomic.Value(bool) = .init(false);
+        const opts = codecs.aac.Mp4PipeOptions{ .io = io_context, .temp_dir = path, .cancelled = &flag };
+        var probe = BlockProbe{ .expected = owned.frames.items[0].data };
+        var source = ShortReader.init(&buf, bytes, 91);
+        _ = try decode(a, &source.interface, opts, probe.sink());
+        try std.testing.expectEqual(owned.totalSamples(), probe.frames);
+
+        const index = std.mem.indexOf(u8, bytes, "moov").? - 4;
+        for ([_]usize{ index / 2, index + 14 }) |cut| {
+            source = ShortReader.init(&buf, bytes[0..cut], 71);
+            try std.testing.expectError(error.EndOfStream, decode(a, &source.interface, opts, probe.sink()));
+        }
+        source = ShortReader.init(&buf, bytes, 67);
+        probe = .{ .cancel = true };
+        try std.testing.expectError(error.Cancelled, decode(a, &source.interface, opts, probe.sink()));
+        try std.testing.expectEqual(1, probe.calls);
+
+        source = ShortReader.init(&buf, bytes, 83);
+        source.cancel_after = .{ .remaining = bytes.len - index / 2, .flag = &flag };
+        probe = .{};
+        try std.testing.expectError(error.Cancelled, decode(a, &source.interface, opts, probe.sink()));
+        try std.testing.expect(source.remaining.len > bytes.len - index);
+        try std.testing.expectEqual(0, probe.calls);
+        flag.store(false, .release);
+
+        // Fail the movie index allocation after the entire mdat was saved.
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        source = ShortReader.init(&buf, bytes, 97);
+        try std.testing.expectError(error.OutOfMemory, decode(failing.allocator(), &source.interface, opts, probe.sink()));
+        try std.testing.expect(source.remaining.len < bytes.len - index);
+        var iter = tmp.dir.iterate();
+        try std.testing.expect(try iter.next(io_context) == null);
+    }
 }
