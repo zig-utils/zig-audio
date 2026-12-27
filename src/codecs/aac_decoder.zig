@@ -2602,6 +2602,7 @@ pub fn decodeM4aReader(a: Allocator, input: *std.Io.Reader, sink: pcm_output.Sin
 /// Reading stops at the last required sample, without waiting for EOF.
 pub fn decodeM4aPipe(a: Allocator, input: *std.Io.Reader, options: Mp4PipeOptions, sink: pcm_output.Sink) !pcm_output.Format {
     if (options.stats) |stats| stats.* = .{};
+    if (options.cancelled) |flag| return @import("../io/interruptible.zig").run(options.io, flag, readMovie, .{ a, input, null, options, sink });
     return readMovie(a, input, null, options, sink);
 }
 
@@ -2612,7 +2613,7 @@ pub fn decodeM4aFile(a: Allocator, file: *std.Io.File.Reader, sink: pcm_output.S
     return readMovie(a, &file.interface, file, null, sink);
 }
 
-fn readMovie(a: Allocator, input: *std.Io.Reader, file: ?*std.Io.File.Reader, pipe: ?Mp4PipeOptions, sink: pcm_output.Sink) !pcm_output.Format {
+fn readMovie(a: Allocator, input: *std.Io.Reader, file: ?*std.Io.File.Reader, pipe: ?Mp4PipeOptions, sink: pcm_output.Sink) anyerror!pcm_output.Format {
     if (input.buffer.len < 12) return error.BufferTooSmall;
     var stream = Mp4Stream{ .a = a, .input = input, .file = file, .pipe = pipe };
     defer if (stream.saved) |saved| saved.file.close(pipe.?.io);

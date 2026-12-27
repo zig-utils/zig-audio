@@ -114,6 +114,7 @@ pub const wma = @import("formats/wma.zig");
 pub const WmaReader = wma.WmaReader;
 pub const WmaFormat = wma.WmaFormat;
 
+pub const interruptible = @import("io/interruptible.zig");
 pub const m4a = @import("formats/m4a.zig");
 pub const M4aReader = m4a.M4aReader;
 
@@ -1329,4 +1330,34 @@ test "chained Ogg resets granules and validates CRC and final page" {
         data[last + 22] ^= 1;
         try std.testing.expectError(error.InvalidFrameData, decodeCompressed(a, data, probe.sink()));
     }
+}
+
+test "external cancellation interrupts a stalled media read and reclaims replay storage" {
+    const a = std.testing.allocator;
+    const io_context = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io_context, ".", a);
+    defer a.free(path);
+    const Stall = struct {
+        flag: std.atomic.Value(bool) = .init(false),
+        reader: std.Io.Reader,
+        interrupted: bool = false,
+        fn stream(r: *std.Io.Reader, _: *std.Io.Writer, _: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("reader", r);
+            self.flag.store(true, .release);
+            std.testing.io.sleep(.fromSeconds(5), .awake) catch {
+                self.interrupted = true;
+                return error.ReadFailed;
+            };
+            return error.EndOfStream;
+        }
+    };
+    var buf = [_]u8{ 0, 0, 1, 0, 'm', 'd', 'a', 't', 1, 2, 3, 4, 5, 6, 7, 8 };
+    var st = Stall{ .reader = .{ .buffer = &buf, .end = buf.len, .seek = 0, .vtable = &.{ .stream = Stall.stream } } };
+    var probe = BlockProbe{};
+    try std.testing.expectError(error.Cancelled, codecs.aac.decodeM4aPipe(a, &st.reader, .{ .io = io_context, .cancelled = &st.flag, .temp_dir = path }, probe.sink()));
+    try std.testing.expect(st.interrupted);
+    var iter = tmp.dir.iterate();
+    try std.testing.expect(try iter.next(io_context) == null);
 }
