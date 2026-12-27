@@ -946,3 +946,79 @@ test {
     _ = streaming;
     _ = codecs;
 }
+
+const BlockProbe = struct {
+    expected: []const u8 = &.{},
+    frames: usize = 0,
+    calls: usize = 0,
+    cancel: bool = false,
+
+    fn write(ctx: *anyopaque, samples: []const f32, format: PcmFormat) !void {
+        const self: *BlockProbe = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        if (self.cancel) return error.Cancelled;
+        try std.testing.expectEqual(48000, format.sample_rate);
+        try std.testing.expectEqual(2, format.channels);
+        try std.testing.expect(samples.len != 0 and samples.len <= 8192 and samples.len % 2 == 0);
+        if (self.expected.len != 0) {
+            const start = self.frames * 8;
+            try std.testing.expect(start + samples.len * 4 <= self.expected.len);
+            for (samples, 0..) |v, i| {
+                const bits = std.mem.readInt(u32, self.expected[start + i * 4 ..][0..4], .little);
+                try std.testing.expectEqual(bits, @as(u32, @bitCast(v)));
+            }
+        }
+        self.frames += samples.len / 2;
+    }
+
+    fn sink(self: *BlockProbe) PcmSink {
+        return .{ .context = self, .writeFn = write };
+    }
+};
+
+test "compressed blocks match owned output and propagate consumer errors" {
+    const cases = [_]struct { bytes: []const u8, frames: usize }{
+        .{ .bytes = @embedFile("fixtures/tone.aac"), .frames = 16384 },
+        .{ .bytes = @embedFile("fixtures/tone.alac.m4a"), .frames = 14880 },
+        .{ .bytes = @embedFile("fixtures/tone.flac"), .frames = 14880 },
+        .{ .bytes = @embedFile("fixtures/tone.m4a"), .frames = 16384 },
+        .{ .bytes = @embedFile("fixtures/tone.mp3"), .frames = 14880 },
+        .{ .bytes = @embedFile("fixtures/tone.ogg"), .frames = 14912 },
+        .{ .bytes = @embedFile("fixtures/tone.opus"), .frames = 14880 },
+        .{ .bytes = @embedFile("fixtures/tone.pcm.mov"), .frames = 14880 },
+        .{ .bytes = @embedFile("fixtures/tone.webm"), .frames = 15048 },
+    };
+    const a = std.testing.allocator;
+    for (cases) |case| {
+        var owned = try Audio.loadFromMemory(a, case.bytes);
+        defer owned.deinit();
+        try std.testing.expectEqual(case.frames, owned.totalSamples());
+        var probe = BlockProbe{ .expected = owned.frames.items[0].data };
+        _ = try decodeCompressed(a, case.bytes, probe.sink());
+        try std.testing.expectEqual(case.frames, probe.frames);
+        try std.testing.expect(probe.calls > 1);
+        probe = .{ .cancel = true };
+        try std.testing.expectError(error.Cancelled, decodeCompressed(a, case.bytes, probe.sink()));
+        try std.testing.expectEqual(1, probe.calls);
+    }
+}
+
+test "compressed FLAC decoding uses fixed scratch across repeated blocks" {
+    const a = std.testing.allocator;
+    const source = @embedFile("fixtures/tone.flac");
+    var reader = try FlacReader.fromMemory(a, source);
+    defer reader.deinit();
+    const offset = reader.audio_data_start;
+    const frames = source[offset..];
+    const repeats = 24;
+    const input = try a.alloc(u8, offset + frames.len * repeats);
+    defer a.free(input);
+    @memcpy(input[0..offset], source[0..offset]);
+    for (0..repeats) |i| @memcpy(input[offset + frames.len * i ..][0..frames.len], frames);
+    const scratch = try a.alloc(u8, 1152 * 1024);
+    defer a.free(scratch);
+    var fixed = std.heap.FixedBufferAllocator.init(scratch);
+    var probe = BlockProbe{};
+    _ = try decodeCompressed(fixed.allocator(), input, probe.sink());
+    try std.testing.expectEqual(14880 * repeats, probe.frames);
+}
