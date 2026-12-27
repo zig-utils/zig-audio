@@ -116,7 +116,10 @@ export fn zig_audio_pcm_free_v1(pcm: ?*PcmF32) void {
 }
 
 test "C ABI version and invalid input handling" {
-    try std.testing.expectEqual(@as(u32, 100), zig_audio_version_v1());
+    const packed_version = zig_audio_version_v1();
+    try std.testing.expectEqual(audio.VERSION.MAJOR, packed_version / 10_000);
+    try std.testing.expectEqual(audio.VERSION.MINOR, packed_version / 100 % 100);
+    try std.testing.expectEqual(audio.VERSION.PATCH, packed_version % 100);
     var pcm: PcmF32 = .{ .samples = null, .sample_count = 0, .sample_rate = 0, .channels = 0 };
     try std.testing.expectEqual(Status.invalid_argument, zig_audio_decode_mono16k_bytes_v1(null, 0, &pcm));
 }

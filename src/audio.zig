@@ -797,12 +797,12 @@ pub fn canWrite(format_type: AudioFormat) bool {
 // ============================================================================
 
 pub const VERSION = struct {
-    pub const MAJOR: u32 = 0;
-    pub const MINOR: u32 = 1;
-    pub const PATCH: u32 = 0;
+    pub const MAJOR: u32 = @intCast(version.major);
+    pub const MINOR: u32 = @intCast(version.minor);
+    pub const PATCH: u32 = @intCast(version.patch);
 
     pub fn string() []const u8 {
-        return "0.1.1";
+        return build_options.version;
     }
 };
 
