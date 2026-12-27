@@ -1121,25 +1121,6 @@ fn skipId3v2(data: []const u8) usize {
     return at;
 }
 
-fn buildAudioFrameF32(
-    allocator: Allocator,
-    interleaved: []const f32,
-    channels: u8,
-    sample_rate: u32,
-) !AudioFrame {
-    const num_samples: u64 = if (channels > 0) interleaved.len / channels else 0;
-    var af = try AudioFrame.init(allocator, num_samples, .f32le, channels, sample_rate);
-    errdefer af.deinit();
-
-    const count: usize = @intCast(num_samples * channels);
-    for (0..count) |i| {
-        const clamped = math.clamp(interleaved[i], -1.0, 1.0);
-        const bits: u32 = @bitCast(clamped);
-        std.mem.writeInt(u32, af.data[i * 4 ..][0..4], bits, .little);
-    }
-    return af;
-}
-
 const pcm_output = @import("../core/pcm_sink.zig");
 
 /// Decode raw AAC-LC frames (e.g. from MP4/M4A/Matroska) into an interleaved f32le AudioFrame.
@@ -1285,11 +1266,6 @@ const Mp4Codec = enum {
     pcm_u8,
 };
 
-const StscEntry = struct {
-    first_chunk: u32,
-    samples_per_chunk: u32,
-};
-
 const Mp4AudioTrack = struct {
     codec: Mp4Codec = .unknown,
     sample_rate: u32 = 44100,
@@ -1301,15 +1277,51 @@ const Mp4AudioTrack = struct {
     uniform_sample_size: u32 = 0,
     sample_count: u32 = 0,
     sample_sizes: []const u8 = &.{}, // raw BE u32 array from stsz
-    stsc_entries: std.ArrayList(StscEntry) = .empty,
-    chunk_offsets: std.ArrayList(u64) = .empty,
+    stsc_entries: []const u8 = &.{},
+    chunk_offsets: []const u8 = &.{},
+    offset_width: usize = 4,
     edit_media_time: i64 = 0,
     edit_duration: u64 = 0,
     has_edit: bool = false,
+};
 
-    fn deinit(self: *Mp4AudioTrack, allocator: Allocator) void {
-        self.stsc_entries.deinit(allocator);
-        self.chunk_offsets.deinit(allocator);
+/// Walk stsc, stsz and stco/co64 in place. All table slices borrow the container.
+const Mp4Iterator = struct {
+    track: *const Mp4AudioTrack,
+    data: []const u8,
+    pcm: bool,
+    sample: usize = 0,
+    chunk: usize = 0,
+    entry: usize = 0,
+    left: usize = 0,
+    offset: usize = 0,
+
+    fn next(self: *Mp4Iterator) !?[]const u8 {
+        const t = self.track;
+        if (self.sample >= t.sample_count) return null;
+        if (self.left == 0) {
+            const pos = self.chunk * t.offset_width;
+            if (pos >= t.chunk_offsets.len) return AudioError.TruncatedData;
+            const offset: u64 = if (t.offset_width == 8)
+                std.mem.readInt(u64, t.chunk_offsets[pos..][0..8], .big)
+            else
+                std.mem.readInt(u32, t.chunk_offsets[pos..][0..4], .big);
+            if (offset > self.data.len) return AudioError.TruncatedData;
+            self.offset = @intCast(offset);
+            self.chunk += 1;
+            while (self.entry + 12 < t.stsc_entries.len and
+                std.mem.readInt(u32, t.stsc_entries[self.entry + 12 ..][0..4], .big) <= self.chunk) self.entry += 12;
+            self.left = std.mem.readInt(u32, t.stsc_entries[self.entry + 4 ..][0..4], .big);
+            if (self.left == 0) return AudioError.InvalidFrameData;
+        }
+        const count = if (self.pcm and t.uniform_sample_size != 0) @min(self.left, t.sample_count - self.sample) else 1;
+        const size: usize = if (t.uniform_sample_size != 0) t.uniform_sample_size else std.mem.readInt(u32, t.sample_sizes[self.sample * 4 ..][0..4], .big);
+        if (size == 0 or count > (self.data.len - self.offset) / size) return AudioError.TruncatedData;
+        const bytes = self.data[self.offset..][0 .. count * size];
+        self.offset += bytes.len;
+        self.sample += count;
+        self.left -= count;
+        return bytes;
     }
 };
 
@@ -1506,7 +1518,7 @@ fn parseSampleEntry(data: []const u8, entry: Mp4Box, track: *Mp4AudioTrack) void
     }
 }
 
-fn parseStbl(allocator: Allocator, data: []const u8, start: usize, end: usize, track: *Mp4AudioTrack) !void {
+fn parseStbl(data: []const u8, start: usize, end: usize, track: *Mp4AudioTrack) !void {
     var pos = start;
     while (readMp4Box(data, pos, end)) |box| {
         if (std.mem.eql(u8, &box.box_type, "stsd")) {
@@ -1532,39 +1544,18 @@ fn parseStbl(allocator: Allocator, data: []const u8, start: usize, end: usize, t
                     track.sample_sizes = data[table_start .. table_start + count * 4];
                 }
             }
-        } else if (std.mem.eql(u8, &box.box_type, "stsc")) {
-            if (box.data_start + 8 <= box.box_end) {
-                const count = std.mem.readInt(u32, data[box.data_start + 4 ..][0..4], .big);
-                var epos = box.data_start + 8;
-                for (0..count) |_| {
-                    if (epos + 12 > box.box_end) break;
-                    const first_chunk = std.mem.readInt(u32, data[epos..][0..4], .big);
-                    const spc = std.mem.readInt(u32, data[epos + 4 ..][0..4], .big);
-                    try track.stsc_entries.append(allocator, .{ .first_chunk = first_chunk, .samples_per_chunk = spc });
-                    epos += 12;
-                }
-            }
-        } else if (std.mem.eql(u8, &box.box_type, "stco")) {
-            if (box.data_start + 8 <= box.box_end) {
-                const count = std.mem.readInt(u32, data[box.data_start + 4 ..][0..4], .big);
-                var epos = box.data_start + 8;
-                for (0..count) |_| {
-                    if (epos + 4 > box.box_end) break;
-                    const off = std.mem.readInt(u32, data[epos..][0..4], .big);
-                    try track.chunk_offsets.append(allocator, off);
-                    epos += 4;
-                }
-            }
-        } else if (std.mem.eql(u8, &box.box_type, "co64")) {
-            if (box.data_start + 8 <= box.box_end) {
-                const count = std.mem.readInt(u32, data[box.data_start + 4 ..][0..4], .big);
-                var epos = box.data_start + 8;
-                for (0..count) |_| {
-                    if (epos + 8 > box.box_end) break;
-                    const off = std.mem.readInt(u64, data[epos..][0..8], .big);
-                    try track.chunk_offsets.append(allocator, off);
-                    epos += 8;
-                }
+        } else if (std.mem.eql(u8, &box.box_type, "stsc") or std.mem.eql(u8, &box.box_type, "stco") or std.mem.eql(u8, &box.box_type, "co64")) {
+            if (box.box_end - box.data_start < 8) return AudioError.TruncatedData;
+            const table = data[box.data_start + 8 .. box.box_end];
+            const count: usize = std.mem.readInt(u32, data[box.data_start + 4 ..][0..4], .big);
+            const is_stsc = std.mem.eql(u8, &box.box_type, "stsc");
+            const width: usize = if (is_stsc) 12 else if (std.mem.eql(u8, &box.box_type, "co64")) 8 else 4;
+            if (count > table.len / width) return AudioError.TruncatedData;
+            if (is_stsc) {
+                track.stsc_entries = table[0 .. count * width];
+            } else {
+                track.chunk_offsets = table[0 .. count * width];
+                track.offset_width = width;
             }
         }
         if (box.box_end <= pos) break;
@@ -1572,9 +1563,8 @@ fn parseStbl(allocator: Allocator, data: []const u8, start: usize, end: usize, t
     }
 }
 
-fn parseTrakForAudio(allocator: Allocator, data: []const u8, start: usize, end: usize) !?Mp4AudioTrack {
+fn parseTrakForAudio(data: []const u8, start: usize, end: usize) !?Mp4AudioTrack {
     var track = Mp4AudioTrack{};
-    errdefer track.deinit(allocator);
 
     var is_audio = false;
     var pos = start;
@@ -1639,7 +1629,7 @@ fn parseTrakForAudio(allocator: Allocator, data: []const u8, start: usize, end: 
                     var ipos = minf.data_start;
                     while (readMp4Box(data, ipos, minf.box_end)) |ibox| {
                         if (std.mem.eql(u8, &ibox.box_type, "stbl")) {
-                            try parseStbl(allocator, data, ibox.data_start, ibox.box_end, &track);
+                            try parseStbl(data, ibox.data_start, ibox.box_end, &track);
                         }
                         if (ibox.box_end <= ipos) break;
                         ipos = ibox.box_end;
@@ -1652,7 +1642,6 @@ fn parseTrakForAudio(allocator: Allocator, data: []const u8, start: usize, end: 
     }
 
     if (!is_audio) {
-        track.deinit(allocator);
         return null;
     }
     if (track.sample_rate == 0 and track.timescale > 0) {
@@ -1863,16 +1852,17 @@ fn alacUnpcBlock(
 fn decodeAlacFrames(
     allocator: Allocator,
     cookie: []const u8,
-    frames: []const []const u8,
-) !AudioFrame {
+    frames: *Mp4Iterator,
+    sink: pcm_output.Sink,
+) !pcm_output.Format {
     const cfg = try AlacConfig.parse(cookie);
     if (cfg.channels == 0 or cfg.channels > 8) return AudioError.UnsupportedChannelCount;
     if (cfg.bit_depth != 16 and cfg.bit_depth != 24 and cfg.bit_depth != 32) return AudioError.UnsupportedBitDepth;
 
-    var pcm: std.ArrayList(f32) = .empty;
-    defer pcm.deinit(allocator);
-
+    const format = pcm_output.Format{ .channels = cfg.channels, .sample_rate = cfg.sample_rate };
     const max_len: usize = @max(@as(usize, cfg.frame_length), 4096);
+    const interleaved = try allocator.alloc(f32, try std.math.mul(usize, max_len, cfg.channels));
+    defer allocator.free(interleaved);
     const pred_buf0 = try allocator.alloc(i32, max_len);
     defer allocator.free(pred_buf0);
     const pred_buf1 = try allocator.alloc(i32, max_len);
@@ -1888,7 +1878,9 @@ fn decodeAlacFrames(
 
     const scale: f32 = 1.0 / @as(f32, @floatFromInt(@as(u64, 1) << @intCast(cfg.bit_depth - 1)));
 
-    for (frames) |pkt| {
+    while (try frames.next()) |pkt| {
+        var channel: usize = 0;
+        var frame_samples: usize = 0;
         var bits = BitReader.init(pkt);
         while (bits.bitsRemaining() >= 3) {
             const tag = try bits.read(3);
@@ -1989,26 +1981,22 @@ fn decodeAlacFrames(
                 }
             }
 
-            try pcm.ensureUnusedCapacity(allocator, num_samples * elem_ch);
-            for (0..num_samples) |s| {
-                pcm.appendAssumeCapacity(@as(f32, @floatFromInt(out_buf0[s])) * scale);
-                if (elem_ch == 2) {
-                    pcm.appendAssumeCapacity(@as(f32, @floatFromInt(out_buf1[s])) * scale);
-                }
+            if (channel + elem_ch > cfg.channels or (channel != 0 and frame_samples != num_samples)) return AudioError.InvalidFrameData;
+            frame_samples = num_samples;
+            for (0..num_samples) |idx| {
+                const base = idx * cfg.channels + channel;
+                interleaved[base] = math.clamp(@as(f32, @floatFromInt(out_buf0[idx])) * scale, -1.0, 1.0);
+                if (elem_ch == 2) interleaved[base + 1] = math.clamp(@as(f32, @floatFromInt(out_buf1[idx])) * scale, -1.0, 1.0);
             }
+            channel += elem_ch;
         }
+        if (channel != cfg.channels) return AudioError.InvalidFrameData;
+        try sink.write(interleaved[0 .. frame_samples * cfg.channels], format);
     }
-
-    return buildAudioFrameF32(allocator, pcm.items, cfg.channels, cfg.sample_rate);
+    return format;
 }
 
-fn decodeMp4Pcm(
-    allocator: Allocator,
-    codec: Mp4Codec,
-    sample_rate: u32,
-    channels: u8,
-    chunks: []const []const u8,
-) !AudioFrame {
+fn decodeMp4Pcm(codec: Mp4Codec, sample_rate: u32, channels: u8, chunks: *Mp4Iterator, sink: pcm_output.Sink) !pcm_output.Format {
     const bps: usize = switch (codec) {
         .pcm_u8 => 1,
         .pcm_s16le, .pcm_s16be => 2,
@@ -2018,12 +2006,14 @@ fn decodeMp4Pcm(
         else => return AudioError.UnsupportedCodec,
     };
 
-    var pcm: std.ArrayList(f32) = .empty;
-    defer pcm.deinit(allocator);
-
-    for (chunks) |chunk| {
+    if (channels == 0) return AudioError.UnsupportedChannelCount;
+    const format = pcm_output.Format{ .channels = channels, .sample_rate = sample_rate };
+    var samples: [8192]f32 = undefined;
+    const capacity = samples.len - samples.len % channels;
+    var used: usize = 0;
+    while (try chunks.next()) |chunk| {
+        if (chunk.len % bps != 0) return AudioError.InvalidFrameData;
         const count = chunk.len / bps;
-        try pcm.ensureUnusedCapacity(allocator, count);
         var pos: usize = 0;
         for (0..count) |_| {
             const sample: f32 = switch (codec) {
@@ -2048,21 +2038,30 @@ fn decodeMp4Pcm(
                 .pcm_f64be => @floatCast(@as(f64, @bitCast(std.mem.readInt(u64, chunk[pos..][0..8], .big)))),
                 else => 0.0,
             };
-            pcm.appendAssumeCapacity(sample);
+            samples[used] = math.clamp(sample, -1.0, 1.0);
+            used += 1;
+            if (used == capacity) {
+                try sink.write(samples[0..used], format);
+                used = 0;
+            }
             pos += bps;
         }
     }
 
-    return buildAudioFrameF32(allocator, pcm.items, channels, sample_rate);
+    try sink.write(samples[0..used], format);
+    return format;
 }
 
 /// Extract audio samples from an MP4/M4A container (`stsz`/`stco`/`co64`/`stsc`/`esds`/`alac`/raw PCM)
 /// and decode them to an interleaved f32le AudioFrame.
 pub fn decodeM4a(allocator: Allocator, data: []const u8) !AudioFrame {
+    return pcm_output.collect(allocator, data, decodeM4aTo);
+}
+
+pub fn decodeM4aTo(allocator: Allocator, data: []const u8, sink: pcm_output.Sink) !pcm_output.Format {
     if (data.len < 8) return AudioError.TruncatedData;
 
     var audio_track: ?Mp4AudioTrack = null;
-    defer if (audio_track) |*t| t.deinit(allocator);
 
     var pos: usize = 0;
     while (readMp4Box(data, pos, data.len)) |top| {
@@ -2070,7 +2069,7 @@ pub fn decodeM4a(allocator: Allocator, data: []const u8) !AudioFrame {
             var mpos = top.data_start;
             while (readMp4Box(data, mpos, top.box_end)) |mbox| {
                 if (std.mem.eql(u8, &mbox.box_type, "trak") and audio_track == null) {
-                    if (try parseTrakForAudio(allocator, data, mbox.data_start, mbox.box_end)) |t| {
+                    if (try parseTrakForAudio(data, mbox.data_start, mbox.box_end)) |t| {
                         audio_track = t;
                     }
                 }
@@ -2084,7 +2083,7 @@ pub fn decodeM4a(allocator: Allocator, data: []const u8) !AudioFrame {
 
     const track = audio_track orelse return AudioError.InvalidFormat;
     if (track.codec == .unknown) return AudioError.UnsupportedCodec;
-    if (track.chunk_offsets.items.len == 0 or track.stsc_entries.items.len == 0) return AudioError.TruncatedData;
+    if (track.sample_count == 0 or track.chunk_offsets.len == 0 or track.stsc_entries.len == 0) return AudioError.TruncatedData;
 
     // For raw PCM tracks with uniform sample size (e.g. 2 or 4 bytes per sample), extract chunk slices directly.
     const is_pcm = switch (track.codec) {
@@ -2092,60 +2091,11 @@ pub fn decodeM4a(allocator: Allocator, data: []const u8) !AudioFrame {
         else => false,
     };
 
-    var sample_slices: std.ArrayList([]const u8) = .empty;
-    defer sample_slices.deinit(allocator);
-
-    var stsc_idx: usize = 0;
-    var sample_idx: usize = 0;
-    const total_samples: usize = track.sample_count;
-
-    for (track.chunk_offsets.items, 0..) |chunk_off_u64, chunk_idx| {
-        if (sample_idx >= total_samples) break;
-        while (stsc_idx + 1 < track.stsc_entries.items.len and
-            track.stsc_entries.items[stsc_idx + 1].first_chunk <= chunk_idx + 1)
-        {
-            stsc_idx += 1;
-        }
-        const spc: usize = track.stsc_entries.items[stsc_idx].samples_per_chunk;
-        if (chunk_off_u64 > data.len) break;
-        var off: usize = @intCast(chunk_off_u64);
-
-        if (is_pcm and track.uniform_sample_size > 0) {
-            const count_here = @min(spc, total_samples - sample_idx);
-            const byte_len = count_here * track.uniform_sample_size;
-            if (off + byte_len > data.len) break;
-            try sample_slices.append(allocator, data[off .. off + byte_len]);
-            sample_idx += count_here;
-        } else {
-            for (0..spc) |_| {
-                if (sample_idx >= total_samples) break;
-                const sz: usize = if (track.uniform_sample_size > 0)
-                    track.uniform_sample_size
-                else blk: {
-                    if (sample_idx * 4 + 4 > track.sample_sizes.len) break :blk 0;
-                    break :blk std.mem.readInt(u32, track.sample_sizes[sample_idx * 4 ..][0..4], .big);
-                };
-                if (sz == 0 or off + sz > data.len) {
-                    sample_idx += 1;
-                    off +|= sz;
-                    continue;
-                }
-                try sample_slices.append(allocator, data[off .. off + sz]);
-                off += sz;
-                sample_idx += 1;
-            }
-        }
-    }
-
-    if (sample_slices.items.len == 0) return AudioError.TruncatedData;
-
-    if (is_pcm) {
-        return decodeMp4Pcm(allocator, track.codec, track.sample_rate, track.channels, sample_slices.items);
-    }
-
+    var frames = Mp4Iterator{ .data = data, .track = &track, .pcm = is_pcm };
+    if (is_pcm) return decodeMp4Pcm(track.codec, track.sample_rate, track.channels, &frames, sink);
     if (track.codec == .alac) {
         const cookie = track.alac_cookie orelse return AudioError.InvalidHeader;
-        return decodeAlacFrames(allocator, cookie, sample_slices.items);
+        return decodeAlacFrames(allocator, cookie, &frames, sink);
     }
 
     // AAC-LC
@@ -2159,7 +2109,7 @@ pub fn decodeM4a(allocator: Allocator, data: []const u8) !AudioFrame {
         if (!supported_aot) return AudioError.UnsupportedCodec;
     }
 
-    return decodeRawFrames(allocator, track.sample_rate, track.channels, sample_slices.items);
+    return decodeRawTo(allocator, track.sample_rate, track.channels, &frames, sink);
 }
 
 // ============================================================================
