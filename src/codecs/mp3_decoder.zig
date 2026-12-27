@@ -1311,7 +1311,7 @@ const FrameCursor = struct {
     header: ParsedFrameHeader,
     synced: bool = true,
 
-    fn next(self: *FrameCursor) ?[]const u8 {
+    fn next(self: *FrameCursor) !?[]const u8 {
         while (self.data.len >= 4) {
             const hdr = if (self.synced) parseFrameHeader(self.data, 0) else confirmedHeader(self.data, 0);
             if (hdr) |h| {
@@ -1348,31 +1348,62 @@ pub fn decodeAllTo(allocator: Allocator, data: []const u8, sink: pcm_output.Sink
     if (first.header.layer != 3) return AudioError.UnsupportedCodec;
 
     var frames = FrameCursor{ .data = audio_slice[first.at..], .header = first.header };
-    const format = pcm_output.Format{ .channels = first.header.channels, .sample_rate = first.header.sample_rate };
+    return decodeFrames(allocator, &frames, first.header, sink);
+}
+
+const ReaderCursor = struct {
+    input: *std.Io.Reader,
+    header: ParsedFrameHeader,
+    frame: [4096]u8 = undefined,
+
+    fn next(self: *ReaderCursor) !?[]const u8 {
+        if (!try @import("../core/encoded.zig").more(self.input)) return null;
+        const bytes = try self.input.peek(4);
+        if (std.mem.eql(u8, bytes[0..3], "TAG")) {
+            try self.input.discardAll(128);
+            return null;
+        }
+        const h = parseFrameHeader(bytes, 0) orelse return AudioError.SyncLost;
+        if (!sameStream(h, self.header) or h.frame_length < 4 or h.frame_length > self.frame.len) return AudioError.InvalidFrameData;
+        const frame = self.frame[0..h.frame_length];
+        try self.input.readSliceAll(frame);
+        return frame;
+    }
+};
+
+pub fn decodeReader(allocator: Allocator, input: *std.Io.Reader, sink: pcm_output.Sink) !pcm_output.Format {
+    const first = parseFrameHeader(try input.peek(4), 0) orelse return AudioError.SyncLost;
+    if (first.layer != 3) return AudioError.UnsupportedCodec;
+    var frames = ReaderCursor{ .input = input, .header = first };
+    return decodeFrames(allocator, &frames, first, sink);
+}
+
+fn decodeFrames(allocator: Allocator, frames: anytype, header: ParsedFrameHeader, sink: pcm_output.Sink) !pcm_output.Format {
+    const format = pcm_output.Format{ .channels = header.channels, .sample_rate = header.sample_rate };
     var trim = pcm_output.Trim{ .skip = DECODER_DELAY };
-    var probe = frames;
-    const first_frame = probe.next() orelse return AudioError.InvalidFrameData;
-    if (readInfoFrame(first_frame, first.header)) |info| {
-        frames = probe;
+    var packet = try frames.next() orelse return AudioError.InvalidFrameData;
+    // LAME padding is a 12-bit frame count. Delay just that suffix instead
+    // of counting every packet before allowing the first callback.
+    var suffix: usize = 0;
+    if (readInfoFrame(packet, header)) |info| {
         if (info.has_gapless) {
             trim.skip += info.delay;
-            // Count actual frames instead of trusting the Xing count of a truncated file.
-            if (info.padding > DECODER_DELAY) {
-                var total: usize = 0;
-                while (probe.next() != null) total = try std.math.add(usize, total, first.header.samples);
-                trim.remaining = total -| (info.delay + info.padding);
-            }
+            suffix = (info.padding -| DECODER_DELAY) * format.channels;
         }
+        packet = try frames.next() orelse return AudioError.TruncatedData;
     }
-
-    var decoder = try Mp3Decoder.init(allocator, first.header.raw_header);
+    const tail = try allocator.alloc(f32, if (suffix == 0) 0 else suffix + 2304);
+    defer allocator.free(tail);
+    var held: usize = 0;
+    var decoder = try Mp3Decoder.init(allocator, header.raw_header);
     defer decoder.deinit();
     const stream_channels = format.channels;
     var frame_pcm: [1152 * 2]f32 = undefined;
     var damaged: usize = 0;
     var i: usize = 0;
-    while (frames.next()) |frm| : (i += 1) {
-        const frm_hdr = parseFrameHeader(frm, 0) orelse first.header;
+    while (true) : (i += 1) {
+        const frm = packet;
+        const frm_hdr = parseFrameHeader(frm, 0) orelse header;
         const frm_ch: usize = frm_hdr.channels;
         const frm_samples: usize = frm_hdr.samples;
 
@@ -1405,7 +1436,18 @@ pub fn decodeAllTo(allocator: Allocator, data: []const u8, sink: pcm_output.Sink
                 frame_pcm[idx * 2 + 1] = v;
             }
         }
-        try sink.write(trim.apply(frame_pcm[0 .. decoded_samples * stream_channels], stream_channels), format);
+        const samples = trim.apply(frame_pcm[0 .. decoded_samples * stream_channels], stream_channels);
+        if (suffix == 0) {
+            try sink.write(samples, format);
+        } else {
+            @memcpy(tail[held..][0..samples.len], samples);
+            held += samples.len;
+            const ready = held -| suffix;
+            try sink.write(tail[0..ready], format);
+            held -= ready;
+            std.mem.copyForwards(f32, tail[0..held], tail[ready..][0..held]);
+        }
+        packet = try frames.next() orelse break;
     }
     return format;
 }
