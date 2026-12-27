@@ -107,7 +107,7 @@ pub const OpusHead = struct {
 
         // Parse channel mapping for family > 0
         if (mapping_family != .rtp) {
-            if (data.len < 21 + channels) return AudioError.TruncatedData;
+            if (data.len < 21 + @as(usize, channels)) return AudioError.TruncatedData;
             head.stream_count = data[19];
             head.coupled_count = data[20];
             head.channel_mapping = data[21..][0..channels];
