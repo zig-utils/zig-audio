@@ -1015,7 +1015,7 @@ test "compressed FLAC decoding uses fixed scratch across repeated blocks" {
     defer a.free(input);
     @memcpy(input[0..offset], source[0..offset]);
     for (0..repeats) |i| @memcpy(input[offset + frames.len * i ..][0..frames.len], frames);
-    const scratch = try a.alloc(u8, 1152 * 1024);
+    const scratch = try a.alloc(u8, 64 * 1024);
     defer a.free(scratch);
     var fixed = std.heap.FixedBufferAllocator.init(scratch);
     var probe = BlockProbe{};

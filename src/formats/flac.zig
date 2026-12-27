@@ -267,10 +267,10 @@ pub const FlacFrameHeader = struct {
         }
 
         const variable = (data[1] & 0x01) != 0;
-        const block_size_code = (data[2] >> 4) & 0x0F;
-        const sample_rate_code = data[2] & 0x0F;
+        const block_size_code: u4 = @truncate(data[2] >> 4);
+        const sample_rate_code: u4 = @truncate(data[2]);
         const channel_assignment: u4 = @truncate((data[3] >> 4) & 0x0F);
-        const bits_per_sample_code = (data[3] >> 1) & 0x07;
+        const bits_per_sample_code: u3 = @truncate(data[3] >> 1);
 
         // Decode block size
         const block_size: u16 = switch (block_size_code) {
@@ -348,6 +348,10 @@ pub const FlacReader = struct {
 
     /// Create reader from memory buffer
     pub fn fromMemory(allocator: std.mem.Allocator, data: []const u8) !Self {
+        return initReader(allocator, data, true);
+    }
+
+    fn initReader(allocator: std.mem.Allocator, data: []const u8, read_comments: bool) !Self {
         if (data.len < 42) return AudioError.TruncatedData;
 
         // Verify FLAC magic
@@ -364,11 +368,12 @@ pub const FlacReader = struct {
             .allocator = allocator,
         };
 
-        try reader.parseMetadata();
+        errdefer reader.deinit();
+        try reader.parseMetadata(read_comments);
         return reader;
     }
 
-    fn parseMetadata(self: *Self) !void {
+    fn parseMetadata(self: *Self, read_comments: bool) !void {
         var found_streaminfo = false;
 
         while (self.pos + 4 <= self.data.len) {
@@ -391,7 +396,8 @@ pub const FlacReader = struct {
                     self.stream_info = try StreamInfo.parse(block_data);
                     found_streaminfo = true;
                 },
-                .vorbis_comment => {
+                .vorbis_comment => if (read_comments) {
+                    if (self.vorbis_comment != null) return AudioError.InvalidHeader;
                     self.vorbis_comment = try VorbisComment.parse(self.allocator, block_data);
                 },
                 else => {},
@@ -777,7 +783,7 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !AudioFrame {
 }
 
 pub fn decodeTo(allocator: std.mem.Allocator, data: []const u8, sink: pcm_output.Sink) !pcm_output.Format {
-    var reader = try FlacReader.fromMemory(allocator, data);
+    var reader = try FlacReader.initReader(allocator, data, false);
     defer reader.deinit();
 
     const default_sr = reader.getSampleRate();
@@ -792,12 +798,12 @@ pub fn decodeTo(allocator: std.mem.Allocator, data: []const u8, sink: pcm_output
     var out_samples: [8192]f32 = undefined;
 
     const max_bs: usize = @max(@as(usize, reader.stream_info.max_block_size), 4096);
-    if (max_bs > 65536) return AudioError.InvalidHeader;
+
     var ch_bufs: [8][]i64 = undefined;
     var alloc_ch: usize = 0;
     defer for (0..alloc_ch) |c| allocator.free(ch_bufs[c]);
     for (0..default_ch) |c| {
-        ch_bufs[c] = try allocator.alloc(i64, 65536);
+        ch_bufs[c] = try allocator.alloc(i64, max_bs);
         alloc_ch += 1;
     }
 
@@ -844,7 +850,7 @@ pub fn decodeTo(allocator: std.mem.Allocator, data: []const u8, sink: pcm_output
             },
             8...15 => @as(usize, 256) << @intCast(bs_code - 8),
         };
-        if (block_size == 0 or block_size > 65536) return AudioError.InvalidFrameData;
+        if (block_size == 0 or block_size > max_bs) return AudioError.InvalidFrameData;
 
         // Sample rate (skip optional trailing header bytes)
         switch (sr_code) {
@@ -991,4 +997,14 @@ test "FLAC writer uses allocator-explicit storage" {
 test "32-bit FLAC frame precision" {
     const header = try FlacFrameHeader.parse(&.{ 0xff, 0xf8, 0xaa, 0xae, 0, 0x8b });
     try std.testing.expectEqual(32, header.bits_per_sample);
+}
+
+test "32-bit mid-side FLAC tracks both reference tones" {
+    var decoded = try decode(std.testing.allocator, @embedFile("../fixtures/tone.flac"));
+    defer decoded.deinit();
+    for (0..14880) |i| {
+        const phase: f64 = 2 * std.math.pi * @as(f64, @floatFromInt(i)) / 48000;
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(0.25 * @sin(440 * phase))), decoded.getSampleF32(i, 0), 1e-7);
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(0.125 * @sin(660 * phase))), decoded.getSampleF32(i, 1), 1e-7);
+    }
 }
