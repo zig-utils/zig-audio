@@ -1,6 +1,7 @@
 // Home Audio Library - FLAC Format
 // Free Lossless Audio Codec decoder/encoder
 
+const pcm_output = @import("../core/pcm_sink.zig");
 const std = @import("std");
 const types = @import("../core/types.zig");
 const frame_mod = @import("../core/frame.zig");
@@ -772,6 +773,10 @@ fn decodeSubframe(br: *BitReader, block_size: usize, bps_in: u8, out: []i64) !vo
 
 /// Decode complete FLAC file from memory into interleaved f32le AudioFrame.
 pub fn decode(allocator: std.mem.Allocator, data: []const u8) !AudioFrame {
+    return pcm_output.collect(allocator, data, decodeTo);
+}
+
+pub fn decodeTo(allocator: std.mem.Allocator, data: []const u8, sink: pcm_output.Sink) !pcm_output.Format {
     var reader = try FlacReader.fromMemory(allocator, data);
     defer reader.deinit();
 
@@ -783,8 +788,8 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !AudioFrame {
     }
 
     var br = BitReader{ .data = data, .byte_pos = reader.audio_data_start };
-    var out_samples: std.ArrayList(f32) = .empty;
-    defer out_samples.deinit(allocator);
+    const format = pcm_output.Format{ .sample_rate = default_sr, .channels = default_ch };
+    var out_samples: [8192]f32 = undefined;
 
     const max_bs: usize = @max(@as(usize, reader.stream_info.max_block_size), 4096);
     if (max_bs > 65536) return AudioError.InvalidHeader;
@@ -905,30 +910,21 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) !AudioFrame {
             br.byte_pos += 2;
         }
 
-        // Interleave into float32 output
-        try out_samples.ensureUnusedCapacity(allocator, block_size * frame_ch);
-        for (0..block_size) |i| {
-            for (0..frame_ch) |ch| {
-                const v: f32 = @floatCast(@as(f64, @floatFromInt(ch_bufs[ch][i])) / scale_denom);
-                out_samples.appendAssumeCapacity(v);
+        var start: usize = 0;
+        while (start < block_size) {
+            const count = @min(block_size - start, out_samples.len / frame_ch);
+            for (0..count) |i| {
+                for (0..frame_ch) |ch| {
+                    out_samples[i * frame_ch + ch] = @floatCast(@as(f64, @floatFromInt(ch_bufs[ch][start + i])) / scale_denom);
+                }
             }
+            try sink.write(out_samples[0 .. count * frame_ch], format);
+            start += count;
         }
         total_frames_decoded += block_size;
     }
-
     if (total_frames_decoded == 0) return AudioError.InvalidFrameData;
-
-    const raw_bytes = try allocator.alloc(u8, out_samples.items.len * 4);
-    @memcpy(raw_bytes, std.mem.sliceAsBytes(out_samples.items));
-
-    return AudioFrame.initFromData(
-        allocator,
-        raw_bytes,
-        total_frames_decoded,
-        .f32le,
-        default_ch,
-        default_sr,
-    );
+    return format;
 }
 
 /// Encode to FLAC format
