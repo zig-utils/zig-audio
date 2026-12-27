@@ -373,6 +373,24 @@ pub const ConversionPreset = utils.ConversionPreset;
 
 const pcm_output = @import("core/pcm_sink.zig");
 
+pub const PcmSink = pcm_output.Sink;
+pub const PcmFormat = pcm_output.Format;
+
+/// Decode borrowed container bytes into synchronous interleaved f32 blocks.
+/// A callback error is returned unchanged. Earlier blocks may already have been delivered.
+pub fn decodeCompressed(allocator: std.mem.Allocator, data: []const u8, sink: PcmSink) !PcmFormat {
+    return switch (AudioFormat.fromMagicBytes(data)) {
+        .mp3 => codecs.mp3.decodeAllTo(allocator, data, sink),
+        .flac => flac.decodeTo(allocator, data, sink),
+        .ogg => codecs.vorbis.decodeOggTo(allocator, data, sink),
+        .opus => codecs.opus.decodeOggOpusTo(allocator, data, sink),
+        .aac => codecs.aac.decodeAdtsTo(allocator, data, sink),
+        .m4a, .alac => codecs.aac.decodeM4aTo(allocator, data, sink),
+        .webm => decodeWebmTo(allocator, data, sink),
+        else => AudioError.UnsupportedFormat,
+    };
+}
+
 fn decodeWebmTo(allocator: std.mem.Allocator, data: []const u8, sink: pcm_output.Sink) !pcm_output.Format {
     var reader = try MatroskaReader.fromMemory(allocator, data);
     defer reader.deinit();
