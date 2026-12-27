@@ -413,6 +413,7 @@ pub fn decodeCompressedReader(allocator: std.mem.Allocator, input: *std.Io.Reade
             try blocks.findTrack();
             break :blk codecs.opus.decodePacketsTo(allocator, blocks.channels, .{ .skip = blocks.skip }, 1, &blocks, sink);
         },
+        .m4a, .alac => codecs.aac.decodeM4aReader(allocator, input, sink),
         .aac => codecs.aac.decodeAdtsReader(allocator, input, sink),
         else => AudioError.UnsupportedFormat,
     };
@@ -1092,5 +1093,44 @@ test "forward-only input matches every PCM bit with split headers and stops on c
         try std.testing.expectError(error.Cancelled, decodeCompressedReader(a, &source.interface, probe.sink()));
         try std.testing.expectEqual(1, probe.calls);
         try std.testing.expect(source.remaining.len > 0);
+    }
+}
+
+test "forward-only MP4 reads fast-start tables and fragments and identifies late indexes" {
+    const a = std.testing.allocator;
+    var buf: [19]u8 = undefined;
+    for ([_][]const u8{
+        @embedFile("fixtures/tone.m4a"),
+        @embedFile("fixtures/tone.alac.m4a"),
+        @embedFile("fixtures/tone.pcm.mov"),
+    }, 0..) |bytes, i| {
+        var owned = try Audio.loadFromMemory(a, bytes);
+        defer owned.deinit();
+        var probe = BlockProbe{ .expected = owned.frames.items[0].data };
+        var late = ShortReader.init(&buf, bytes, 1);
+        try std.testing.expectError(error.SeekRequired, decodeCompressedReader(a, &late.interface, probe.sink()));
+        try std.testing.expect(late.remaining.len > bytes.len / 2);
+
+        // Move the fixture's single track index before mdat and adjust stco.
+        const start = std.mem.indexOf(u8, bytes, "mdat").? - 4;
+        const moov = std.mem.indexOf(u8, bytes, "moov").? - 4;
+        const movie = bytes[moov..];
+        const front = try std.mem.concat(a, u8, &.{ bytes[0..start], movie, bytes[start..moov] });
+        defer a.free(front);
+        const table = std.mem.indexOf(u8, front, "stco").?;
+        const count = std.mem.readInt(u32, front[table + 8 ..][0..4], .big);
+        for (0..count) |k| {
+            const field = front[table + 12 + k * 4 ..][0..4];
+            std.mem.writeInt(u32, field, std.mem.readInt(u32, field, .big) + @as(u32, @intCast(movie.len)), .big);
+        }
+        var source = ShortReader.init(&buf, front, 1);
+        _ = try decodeCompressedReader(a, &source.interface, probe.sink());
+        try std.testing.expectEqual(owned.totalSamples(), probe.frames);
+        if (i == 0) {
+            var fragmented = ShortReader.init(&buf, @embedFile("fixtures/tone.fragmented.m4a"), 3);
+            probe.frames = 0;
+            _ = try decodeCompressedReader(a, &fragmented.interface, probe.sink());
+            try std.testing.expectEqual(owned.totalSamples(), probe.frames);
+        }
     }
 }
