@@ -371,6 +371,19 @@ pub const ConversionPreset = utils.ConversionPreset;
 // High-Level API
 // ============================================================================
 
+const pcm_output = @import("core/pcm_sink.zig");
+
+fn decodeWebmTo(allocator: std.mem.Allocator, data: []const u8, sink: pcm_output.Sink) !pcm_output.Format {
+    var reader = try MatroskaReader.fromMemory(allocator, data);
+    defer reader.deinit();
+    if (reader.codec != .opus) return AudioError.UnsupportedFormat;
+    var blocks = matroska.BlockIterator.init(data, reader.cluster_offset);
+    const start = blocks;
+    if (try blocks.next() == null) return AudioError.InvalidFormat;
+    blocks = start;
+    return codecs.opus.decodePacketsTo(allocator, reader.channels, .{ .skip = 312 }, 1.0, &blocks, sink);
+}
+
 /// Audio file for simple operations
 pub const Audio = struct {
     frames: std.ArrayList(AudioFrame),
@@ -605,23 +618,13 @@ pub const Audio = struct {
     }
 
     fn loadWebm(allocator: std.mem.Allocator, data: []const u8) !Self {
-        var reader = try MatroskaReader.fromMemory(allocator, data);
-        defer reader.deinit();
-
-        const pkts = try matroska.extractBlocks(allocator, data, reader.cluster_offset);
-        defer allocator.free(pkts);
-        if (pkts.len == 0) return AudioError.InvalidFormat;
-
         var frames: std.ArrayList(AudioFrame) = .empty;
         errdefer {
             for (frames.items) |*f| f.deinit();
             frames.deinit(allocator);
         }
 
-        var decoded = switch (reader.codec) {
-            .opus => try codecs.opus.decodePackets(allocator, reader.channels, 312, pkts),
-            else => return AudioError.UnsupportedFormat,
-        };
+        var decoded = try pcm_output.collect(allocator, data, decodeWebmTo);
         errdefer decoded.deinit();
         try frames.append(allocator, decoded);
 
