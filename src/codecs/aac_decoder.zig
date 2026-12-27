@@ -1235,14 +1235,43 @@ pub fn decodeAdtsTo(allocator: Allocator, data: []const u8, sink: pcm_output.Sin
     }
 
     const stream_start = first_at orelse return AudioError.SyncLost;
+    var frames = AdtsIterator{ .data = data[stream_start..], .first = first_hdr };
+    return decodeAdtsFrames(allocator, first_hdr, &frames, sink);
+}
+
+const AdtsReader = struct {
+    input: *std.Io.Reader,
+    first: ParsedAdts,
+    packet: [8191]u8 = undefined,
+
+    fn next(self: *AdtsReader) !?[]const u8 {
+        if (!try @import("../core/encoded.zig").more(self.input)) return null;
+        const hdr = parseAdtsAt(try self.input.peek(7), 0) orelse return AudioError.SyncLost;
+        if (!sameAdtsStream(hdr, self.first)) return AudioError.InvalidFrameData;
+        const offset: usize = if (hdr.protection_absent) 7 else 9;
+        self.input.toss(7);
+        if (offset > 7) try self.input.discardAll(2);
+        if (hdr.frame_length == offset) return AudioError.InvalidFrameData;
+        const payload = self.packet[0 .. hdr.frame_length - offset];
+        try self.input.readSliceAll(payload);
+        return payload;
+    }
+};
+
+pub fn decodeAdtsReader(allocator: Allocator, input: *std.Io.Reader, sink: pcm_output.Sink) !pcm_output.Format {
+    const first = parseAdtsAt(try input.peek(7), 0) orelse return AudioError.SyncLost;
+    var frames = AdtsReader{ .input = input, .first = first };
+    return decodeAdtsFrames(allocator, first, &frames, sink);
+}
+
+fn decodeAdtsFrames(allocator: Allocator, first_hdr: ParsedAdts, frames: anytype, sink: pcm_output.Sink) !pcm_output.Format {
     const sample_rate = tables.SAMPLE_RATES[first_hdr.sr_idx];
     const channels: u8 = if (first_hdr.ch_cfg < tables.CHANNEL_CONFIGS.len and tables.CHANNEL_CONFIGS[first_hdr.ch_cfg] > 0)
         tables.CHANNEL_CONFIGS[first_hdr.ch_cfg]
     else
         2;
 
-    var frames = AdtsIterator{ .data = data[stream_start..], .first = first_hdr };
-    return decodeRawTo(allocator, sample_rate, channels, &frames, sink);
+    return decodeRawTo(allocator, sample_rate, channels, frames, sink);
 }
 
 // ============================================================================

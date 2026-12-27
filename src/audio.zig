@@ -391,6 +391,20 @@ pub fn decodeCompressed(allocator: std.mem.Allocator, data: []const u8, sink: Pc
     };
 }
 
+/// Decode a forward-only compressed stream. The caller provides a buffered
+/// reader (at least 12 bytes) and owns its lifetime. A failing sink stops
+/// input immediately, even if more packets are already buffered.
+pub fn decodeCompressedReader(allocator: std.mem.Allocator, input: *std.Io.Reader, sink: PcmSink) !PcmFormat {
+    if (input.buffer.len < 12) return error.BufferTooSmall;
+    try @import("core/encoded.zig").skipTags(input);
+    return switch (AudioFormat.fromMagicBytes(try input.peek(12))) {
+        .mp3 => codecs.mp3.decodeReader(allocator, input, sink),
+        .flac => flac.decodeReader(allocator, input, sink),
+        .aac => codecs.aac.decodeAdtsReader(allocator, input, sink),
+        else => AudioError.UnsupportedFormat,
+    };
+}
+
 fn decodeWebmTo(allocator: std.mem.Allocator, data: []const u8, sink: pcm_output.Sink) !pcm_output.Format {
     var reader = try MatroskaReader.fromMemory(allocator, data);
     defer reader.deinit();
@@ -1021,4 +1035,46 @@ test "compressed FLAC decoding uses fixed scratch across repeated blocks" {
     var probe = BlockProbe{};
     _ = try decodeCompressed(fixed.allocator(), input, probe.sink());
     try std.testing.expectEqual(14880 * repeats, probe.frames);
+}
+
+const ShortReader = struct {
+    interface: std.Io.Reader,
+    remaining: []const u8,
+    step: usize,
+
+    fn init(buf: []u8, bytes: []const u8, step: usize) ShortReader {
+        return .{ .interface = .{ .buffer = buf, .seek = 0, .end = 0, .vtable = &.{ .stream = stream } }, .remaining = bytes, .step = step };
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *ShortReader = @fieldParentPtr("interface", r);
+        if (self.remaining.len == 0) return error.EndOfStream;
+        const n = try w.write(self.remaining[0..limit.minInt(@min(self.step, self.remaining.len))]);
+        self.remaining = self.remaining[n..];
+        return n;
+    }
+};
+
+test "forward-only input matches every PCM bit with split headers and stops on cancellation" {
+    const a = std.testing.allocator;
+    var buf: [37]u8 = undefined;
+    for ([_][]const u8{
+        @embedFile("fixtures/tone.mp3"),
+        @embedFile("fixtures/tone.aac"),
+        @embedFile("fixtures/tone.flac"),
+    }) |bytes| {
+        var owned = try Audio.loadFromMemory(a, bytes);
+        defer owned.deinit();
+        for ([_]usize{ 1, 31 }) |step| {
+            var source = ShortReader.init(&buf, bytes, step);
+            var probe = BlockProbe{ .expected = owned.frames.items[0].data };
+            _ = try decodeCompressedReader(a, &source.interface, probe.sink());
+            try std.testing.expectEqual(owned.totalSamples(), probe.frames);
+        }
+        var source = ShortReader.init(&buf, bytes, 1);
+        var probe = BlockProbe{ .cancel = true };
+        try std.testing.expectError(error.Cancelled, decodeCompressedReader(a, &source.interface, probe.sink()));
+        try std.testing.expectEqual(1, probe.calls);
+        try std.testing.expect(source.remaining.len > 0);
+    }
 }
