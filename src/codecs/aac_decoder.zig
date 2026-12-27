@@ -2229,6 +2229,7 @@ test "AAC silent raw frame decode" {
 const Mp4Stream = struct {
     a: Allocator,
     input: *std.Io.Reader,
+    file: ?*std.Io.File.Reader = null,
     position: u64 = 0,
     packet: std.ArrayList(u8) = .empty,
     fragment: std.ArrayList(u8) = .empty,
@@ -2261,8 +2262,14 @@ const Mp4Stream = struct {
     }
 
     fn skipTo(self: *Mp4Stream, target: u64) !void {
-        if (target < self.position) return error.SeekRequired;
-        try self.input.discardAll64(target - self.position);
+        if (target == self.position) return;
+        if (self.file) |file| {
+            if (target > try file.getSize()) return AudioError.TruncatedData;
+            try file.seekTo(target);
+        } else {
+            if (target < self.position) return error.SeekRequired;
+            try self.input.discardAll64(target - self.position);
+        }
         self.position = target;
     }
 
@@ -2357,6 +2364,7 @@ const Mp4Stream = struct {
         while (self.remaining == 0) {
             if (self.media_end != 0) {
                 if (try self.nextRun()) break;
+                if (self.media_end == math.maxInt(u64)) return null;
                 try self.skipTo(self.media_end);
                 self.media_end = 0;
             }
@@ -2383,14 +2391,26 @@ const Mp4Stream = struct {
 };
 
 pub fn decodeM4aReader(a: Allocator, input: *std.Io.Reader, sink: pcm_output.Sink) !pcm_output.Format {
-    var stream = Mp4Stream{ .a = a, .input = input };
+    return readMovie(a, input, null, sink);
+}
+
+/// Use positional access for files whose movie index follows the media.
+pub fn decodeM4aFile(a: Allocator, file: *std.Io.File.Reader, sink: pcm_output.Sink) !pcm_output.Format {
+    _ = try file.getSize();
+    try file.seekTo(0);
+    return readMovie(a, &file.interface, file, sink);
+}
+
+fn readMovie(a: Allocator, input: *std.Io.Reader, file: ?*std.Io.File.Reader, sink: pcm_output.Sink) !pcm_output.Format {
+    if (input.buffer.len < 12) return error.BufferTooSmall;
+    var stream = Mp4Stream{ .a = a, .input = input, .file = file };
     defer stream.packet.deinit(a);
     defer stream.fragment.deinit(a);
     var movie: std.ArrayList(u8) = .empty;
     defer movie.deinit(a);
     while (true) {
         const b = try stream.box();
-        if (std.mem.eql(u8, &b.kind, "mdat")) return error.SeekRequired;
+        if (file == null and std.mem.eql(u8, &b.kind, "mdat")) return error.SeekRequired;
         if (std.mem.eql(u8, &b.kind, "moov")) {
             try stream.readIndex(b.end, &movie);
             const track = try audioTrack(movie.items);

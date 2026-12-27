@@ -1159,3 +1159,21 @@ test "forward-only decoding rejects incomplete packets without swallowing sink e
         try std.testing.expect(probe.frames > 0);
     }
 }
+
+test "seekable MP4 reads a trailing index then seeks to individual samples" {
+    const a = std.testing.allocator;
+    const io_context = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes = @embedFile("fixtures/tone.m4a");
+    try tmp.dir.writeFile(io_context, .{ .sub_path = "late.m4a", .data = bytes });
+    const file = try tmp.dir.openFile(io_context, "late.m4a", .{});
+    defer file.close(io_context);
+    var buf: [79]u8 = undefined;
+    var reader = file.reader(io_context, &buf);
+    var owned = try Audio.loadFromMemory(a, bytes);
+    defer owned.deinit();
+    var probe = BlockProbe{ .expected = owned.frames.items[0].data };
+    _ = try codecs.aac.decodeM4aFile(a, &reader, probe.sink());
+    try std.testing.expectEqual(owned.totalSamples(), probe.frames);
+}
