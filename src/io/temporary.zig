@@ -7,6 +7,12 @@ const Io = std.Io;
 pub fn create(io: Io, path: []const u8) !Io.File {
     const dir = try Io.Dir.cwd().openDir(io, path, .{});
     defer dir.close(io);
+    if (@import("builtin").os.tag == .linux and @hasField(std.os.linux.O, "TMPFILE")) {
+        const linux = std.os.linux;
+        const fd = linux.openat(dir.handle, ".", .{ .ACCMODE = .RDWR, .TMPFILE = true, .DIRECTORY = true, .CLOEXEC = true, .EXCL = true }, 0o600);
+        if (linux.errno(fd) == .SUCCESS) return .{ .handle = @intCast(fd), .flags = .{ .nonblocking = false } };
+        // Filesystems without anonymous files use the protected unlink path.
+    }
     var nonce: u128 = undefined;
     try io.randomSecure(std.mem.asBytes(&nonce));
     const name = "zig-audio-".* ++ std.fmt.hex(nonce);
@@ -22,6 +28,7 @@ pub fn create(io: Io, path: []const u8) !Io.File {
         .permissions = .fromMode(0o600),
     });
     errdefer file.close(io);
+    errdefer dir.deleteFile(io, &name) catch {};
     try dir.deleteFile(io, &name);
     return file;
 }
