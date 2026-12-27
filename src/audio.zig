@@ -1000,6 +1000,8 @@ test "compressed blocks match owned output and propagate consumer errors" {
         .{ .bytes = @embedFile("fixtures/tone.flac"), .frames = 14880 },
         .{ .bytes = @embedFile("fixtures/tone.m4a"), .frames = 14880 },
         .{ .bytes = @embedFile("fixtures/tone.mp3"), .frames = 14880 },
+        // The Vorbis EOS granule and libsndfile both report 14912 at 48 kHz.
+        // Decoding through the full final transform would incorrectly give 15360.
         .{ .bytes = @embedFile("fixtures/tone.ogg"), .frames = 14912 },
         .{ .bytes = @embedFile("fixtures/tone.opus"), .frames = 14880 },
         .{ .bytes = @embedFile("fixtures/tone.pcm.mov"), .frames = 14880 },
@@ -1354,4 +1356,12 @@ test "external cancellation interrupts a stalled media read and reclaims replay 
     try std.testing.expect(st.interrupted);
     var iter = tmp.dir.iterate();
     try std.testing.expect(try iter.next(io_context) == null);
+}
+
+test "Ogg byte prefix consumer stops before an invalid trailing link" {
+    for ([_][]const u8{ @embedFile("fixtures/tone.ogg") ++ "OggS", @embedFile("fixtures/tone.opus") ++ "OggS" }) |bytes| {
+        var probe = BlockProbe{ .cancel = true };
+        try std.testing.expectError(error.Cancelled, decodeCompressed(std.testing.allocator, bytes, probe.sink()));
+        try std.testing.expectEqual(1, probe.calls);
+    }
 }
