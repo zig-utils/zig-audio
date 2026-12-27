@@ -309,7 +309,7 @@ pub const FlacFrameHeader = struct {
             4 => 16,
             5 => 20,
             6 => 24,
-            7 => return AudioError.InvalidFrameData,
+            7 => 32,
         };
 
         return Self{
@@ -869,7 +869,7 @@ pub fn decodeTo(allocator: std.mem.Allocator, data: []const u8, sink: pcm_output
             4 => 16,
             5 => 20,
             6 => 24,
-            7 => return AudioError.InvalidFrameData,
+            7 => 32,
         };
 
         const frame_ch: usize = if (ch_assign <= 7) @as(usize, ch_assign) + 1 else if (ch_assign <= 10) 2 else return AudioError.InvalidFrameData;
@@ -986,4 +986,9 @@ test "FLAC writer uses allocator-explicit storage" {
     try std.testing.expectEqual(@as(u32, 44100), reader.getSampleRate());
     try std.testing.expectEqual(@as(u8, 2), reader.getChannels());
     try std.testing.expectEqual(@as(u8, 16), reader.getBitsPerSample());
+}
+
+test "32-bit FLAC frame precision" {
+    const header = try FlacFrameHeader.parse(&.{ 0xff, 0xf8, 0xaa, 0xae, 0, 0x8b });
+    try std.testing.expectEqual(32, header.bits_per_sample);
 }
