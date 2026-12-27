@@ -1140,6 +1140,8 @@ fn buildAudioFrameF32(
     return af;
 }
 
+const pcm_output = @import("../core/pcm_sink.zig");
+
 /// Decode raw AAC-LC frames (e.g. from MP4/M4A/Matroska) into an interleaved f32le AudioFrame.
 pub fn decodeRawFrames(
     allocator: Allocator,
@@ -1149,57 +1151,93 @@ pub fn decodeRawFrames(
 ) !AudioFrame {
     if (frames.len == 0) return AudioError.TruncatedData;
 
+    var iter = pcm_output.PacketSlice{ .packets = frames };
+    var output = pcm_output.Collector{ .allocator = allocator };
+    defer output.deinit();
+    const format = try decodeRawTo(allocator, sample_rate, channels, &iter, output.sink());
+    return output.finish(format);
+}
+
+fn decodeRawTo(allocator: Allocator, sample_rate: u32, channels: u8, frames: anytype, sink: pcm_output.Sink) !pcm_output.Format {
     const initial_ch: u8 = if (channels > 0) channels else 2;
     var decoder = try AacDecoder.init(allocator, sample_rate, initial_ch, .aac_lc);
     defer decoder.deinit();
 
-    var pcm: std.ArrayList(f32) = .empty;
-    defer pcm.deinit(allocator);
-
-    var out_channels: u8 = 0;
+    var format = pcm_output.Format{ .sample_rate = sample_rate, .channels = initial_ch };
     var decoded_frames: usize = 0;
     var damaged: usize = 0;
+    var pending_silence: usize = 0;
+    var locked = false;
     var ch_bufs: [MAX_CHANNELS][FRAME_LEN_LONG]f32 = undefined;
+    var interleaved: [MAX_CHANNELS * FRAME_LEN_LONG]f32 = undefined;
+    const silence: [MAX_CHANNELS * FRAME_LEN_LONG]f32 = @splat(0);
 
-    for (frames) |pkt| {
+    while (try frames.next()) |pkt| {
         decoded_frames += 1;
         const raw = stripAdtsIfExact(pkt);
         const n_ch = decoder.decodeRawBlock(raw, &ch_bufs) catch |e| {
             damaged += 1;
-            const max_damaged = @max(@as(usize, 3), decoded_frames / 20);
-            if (damaged > max_damaged) return e;
+            if (damaged > @max(@as(usize, 3), decoded_frames / 20)) return e;
             decoder.reset();
-            const silent_ch: usize = if (out_channels > 0) out_channels else initial_ch;
-            try pcm.appendNTimes(allocator, 0.0, FRAME_LEN_LONG * silent_ch);
+            pending_silence += 1;
             continue;
         };
-
         if (n_ch == 0) continue;
-        if (out_channels == 0) {
-            out_channels = @intCast(n_ch);
+        if (!locked) {
+            format.channels = @intCast(n_ch);
+            locked = true;
         }
-
-        const target_ch: usize = out_channels;
-        try pcm.ensureUnusedCapacity(allocator, FRAME_LEN_LONG * target_ch);
-        for (0..FRAME_LEN_LONG) |s| {
+        const target_ch: usize = format.channels;
+        while (pending_silence > 0) : (pending_silence -= 1) {
+            try sink.write(silence[0 .. FRAME_LEN_LONG * target_ch], format);
+        }
+        for (0..FRAME_LEN_LONG) |idx| {
             for (0..target_ch) |c| {
-                const sample = if (c < n_ch)
-                    ch_bufs[c][s]
-                else if (n_ch == 1)
-                    ch_bufs[0][s]
-                else
-                    0.0;
-                pcm.appendAssumeCapacity(sample);
+                const sample = if (c < n_ch) ch_bufs[c][idx] else if (n_ch == 1) ch_bufs[0][idx] else 0.0;
+                interleaved[idx * target_ch + c] = math.clamp(sample, -1.0, 1.0);
             }
         }
+        try sink.write(interleaved[0 .. FRAME_LEN_LONG * target_ch], format);
     }
-
-    const final_ch = if (out_channels > 0) out_channels else initial_ch;
-    return buildAudioFrameF32(allocator, pcm.items, final_ch, sample_rate);
+    if (decoded_frames == 0) return AudioError.TruncatedData;
+    if (format.channels > MAX_CHANNELS) return AudioError.UnsupportedChannelCount;
+    while (pending_silence > 0) : (pending_silence -= 1) {
+        try sink.write(silence[0 .. FRAME_LEN_LONG * @as(usize, format.channels)], format);
+    }
+    return format;
 }
 
-/// Decode an ADTS AAC stream (with optional leading ID3v2 tags) into an interleaved f32le AudioFrame.
+const AdtsIterator = struct {
+    data: []const u8,
+    first: ParsedAdts,
+    synced: bool = true,
+
+    fn next(self: *AdtsIterator) !?[]const u8 {
+        while (self.data.len >= 7) {
+            const hdr_opt = if (self.synced) parseAdtsAt(self.data, 0) else confirmedAdtsHeader(self.data, 0);
+            if (hdr_opt) |hdr| {
+                if (sameAdtsStream(hdr, self.first)) {
+                    if (hdr.frame_length > self.data.len) break;
+                    const hdr_size: usize = if (hdr.protection_absent) 7 else 9;
+                    const payload = self.data[hdr_size..hdr.frame_length];
+                    self.data = self.data[hdr.frame_length..];
+                    self.synced = true;
+                    if (payload.len != 0) return payload;
+                    continue;
+                }
+            }
+            self.synced = false;
+            self.data = self.data[1..];
+        }
+        return null;
+    }
+};
+
 pub fn decodeAdts(allocator: Allocator, data: []const u8) !AudioFrame {
+    return pcm_output.collect(allocator, data, decodeAdtsTo);
+}
+
+pub fn decodeAdtsTo(allocator: Allocator, data: []const u8, sink: pcm_output.Sink) !pcm_output.Format {
     const start = skipId3v2(data);
     const search_end = @min(data.len, start + 64 * 1024);
 
@@ -1222,31 +1260,8 @@ pub fn decodeAdts(allocator: Allocator, data: []const u8) !AudioFrame {
     else
         2;
 
-    var raw_frames: std.ArrayList([]const u8) = .empty;
-    defer raw_frames.deinit(allocator);
-
-    at = stream_start;
-    var synced = true;
-    while (at + 7 <= data.len) {
-        const hdr_opt = if (synced) parseAdtsAt(data, at) else confirmedAdtsHeader(data, at);
-        if (hdr_opt) |hdr| {
-            if (sameAdtsStream(hdr, first_hdr)) {
-                if (at + hdr.frame_length > data.len) break;
-                const hdr_size: usize = if (hdr.protection_absent) 7 else 9;
-                if (hdr.frame_length > hdr_size) {
-                    try raw_frames.append(allocator, data[at + hdr_size .. at + hdr.frame_length]);
-                }
-                at += hdr.frame_length;
-                synced = true;
-                continue;
-            }
-        }
-        synced = false;
-        at += 1;
-    }
-
-    if (raw_frames.items.len == 0) return AudioError.SyncLost;
-    return decodeRawFrames(allocator, sample_rate, channels, raw_frames.items);
+    var frames = AdtsIterator{ .data = data[stream_start..], .first = first_hdr };
+    return decodeRawTo(allocator, sample_rate, channels, &frames, sink);
 }
 
 // ============================================================================
