@@ -2343,8 +2343,26 @@ const Mp4Stream = struct {
     }
 
     fn readIndex(self: *Mp4Stream, end: u64, dest: *std.ArrayList(u8)) !void {
+        const limit = 16 * 1024 * 1024;
+        if (end == math.maxInt(u64)) {
+            // A final size-zero moov extends to EOF. Grow only the index,
+            // subject to the same bound as explicitly sized movie boxes.
+            dest.clearRetainingCapacity();
+            while (true) {
+                try self.check();
+                if (self.input.bufferedLen() == 0) self.input.fillMore() catch |e| switch (e) {
+                    error.EndOfStream => return,
+                    else => return e,
+                };
+                const bytes = self.input.buffered();
+                if (bytes.len > limit - dest.items.len) return error.IndexTooLarge;
+                try dest.appendSlice(self.a, bytes);
+                self.input.toss(bytes.len);
+                self.position = try math.add(u64, self.position, bytes.len);
+            }
+        }
         const len = end - self.position;
-        if (len > 16 * 1024 * 1024) return error.IndexTooLarge;
+        if (len > limit) return error.IndexTooLarge;
         try dest.resize(self.a, @intCast(len));
         var offset: usize = 0;
         while (offset < dest.items.len) {

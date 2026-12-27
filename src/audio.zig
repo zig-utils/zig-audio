@@ -1233,3 +1233,45 @@ test "late MP4 replays only saved media and closes scratch on success, errors an
         try std.testing.expect(try iter.next(io_context) == null);
     }
 }
+
+test "late MP4 preserves offsets across multiple media boxes under a fixed memory budget" {
+    const a = std.testing.allocator;
+    const bytes = @embedFile("fixtures/tone.pcm.mov");
+    const start = std.mem.indexOf(u8, bytes, "mdat").? - 4;
+    const extra = 2 * 1024 * 1024;
+    const encoded = try a.alloc(u8, bytes.len + extra);
+    defer a.free(encoded);
+    @memcpy(encoded[0..start], bytes[0..start]);
+    const first = encoded[start..][0..extra];
+    @memset(first, 0);
+    std.mem.writeInt(u32, first[0..4], 1, .big);
+    @memcpy(first[4..8], "mdat");
+    std.mem.writeInt(u64, first[8..16], extra, .big);
+    @memcpy(encoded[start + extra ..], bytes[start..]);
+    const movie = std.mem.indexOf(u8, encoded, "moov").? - 4;
+    std.mem.writeInt(u32, encoded[movie..][0..4], 0, .big);
+    const table = std.mem.indexOf(u8, encoded, "stco").?;
+    const count = std.mem.readInt(u32, encoded[table + 8 ..][0..4], .big);
+    for (0..count) |i| {
+        const offset = encoded[table + 12 + i * 4 ..][0..4];
+        std.mem.writeInt(u32, offset, std.mem.readInt(u32, offset, .big) + extra, .big);
+    }
+
+    const scratch = try a.alloc(u8, 128 * 1024);
+    defer a.free(scratch);
+    var fixed = std.heap.FixedBufferAllocator.init(scratch);
+    var buf: [8192]u8 = undefined;
+    var source = ShortReader.init(&buf, encoded, 4093);
+    var owned = try Audio.loadFromMemory(a, bytes);
+    defer owned.deinit();
+    var probe = BlockProbe{ .expected = owned.frames.items[0].data };
+    const io_context = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io_context, ".", a);
+    defer a.free(path);
+    _ = try codecs.aac.decodeM4aPipe(fixed.allocator(), &source.interface, .{ .io = io_context, .temp_dir = path }, probe.sink());
+    try std.testing.expectEqual(owned.totalSamples(), probe.frames);
+    var iter = tmp.dir.iterate();
+    try std.testing.expect(try iter.next(io_context) == null);
+}
