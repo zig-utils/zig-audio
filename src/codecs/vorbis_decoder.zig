@@ -1871,14 +1871,33 @@ pub fn decodeOggTo(allocator: Allocator, data: []const u8, sink: pcm_output.Sink
         break :blk try VorbisDecoder.initWithSetup(allocator, setup);
     };
     defer decoder.deinit();
+    return decodePackets(allocator, &decoder, &packets, sink);
+}
+
+pub fn decodeOggReader(allocator: Allocator, packets: *ogg.PacketReader, header: []const u8, sink: pcm_output.Sink) !pcm_output.Format {
+    const id = try parseIdentification(header);
+    try validateCommentHeader(try packets.readPacket(true) orelse return AudioError.TruncatedData);
+    var decoder = blk: {
+        var setup = try parseSetup(allocator, try packets.next() orelse return AudioError.InvalidHeader, id);
+        errdefer setup.deinit();
+        break :blk try VorbisDecoder.initWithSetup(allocator, setup);
+    };
+    defer decoder.deinit();
+    return decodePackets(allocator, &decoder, packets, sink);
+}
+
+fn decodePackets(allocator: Allocator, decoder: *VorbisDecoder, packets: anytype, sink: pcm_output.Sink) !pcm_output.Format {
     const format = pcm_output.Format{ .channels = decoder.setup.channels, .sample_rate = decoder.setup.sample_rate };
     const scratch = try allocator.alloc(f32, @as(usize, decoder.setup.blocksize[1]) * format.channels);
     defer allocator.free(scratch);
-    var trim = pcm_output.Trim{ .remaining = packets.last_granule orelse std.math.maxInt(usize) };
+    var position: usize = 0;
     while (try packets.next()) |packet| {
         if (packet.len == 0) continue;
         const written = try decoder.decodePacket(packet, scratch);
-        try sink.write(trim.apply(scratch[0..written], format.channels), format);
+        const end = if (@TypeOf(packets) == *ogg.PacketReader) packets.end else packets.last_granule;
+        const count = @min(written / format.channels, (end orelse std.math.maxInt(usize)) -| position);
+        try sink.write(scratch[0 .. count * format.channels], format);
+        position += count;
     }
     return format;
 }

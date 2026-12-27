@@ -4138,9 +4138,14 @@ pub fn decodePacketsTo(allocator: Allocator, channels: u8, bounds: pcm_output.Tr
     const buf = try allocator.alloc(f32, MAX_FRAME_SIZE * @as(usize, channels));
     defer allocator.free(buf);
     var trim = bounds;
+    var position: usize = 0;
     while (try packets.next()) |pkt| {
         if (pkt.len == 0) continue;
         const count = try decoder.core.decodePacket(pkt, buf);
+        if (@TypeOf(packets) == *ogg.PacketReader) {
+            if (packets.end) |end| trim.remaining = end -| (position + trim.skip);
+            position += count;
+        }
         const samples = trim.apply(buf[0 .. count * channels], channels);
         for (samples) |*sample| sample.* = math.clamp(sample.* * gain, -1.0, 1.0);
         try sink.write(samples, format);
@@ -4233,4 +4238,13 @@ test "Opus CELT silent packet decode" {
     try std.testing.expectEqual(@as(u64, 960), frame.num_samples);
     try std.testing.expectEqual(@as(u8, 1), frame.channels);
     try std.testing.expectEqual(@as(u32, 48000), frame.sample_rate);
+}
+
+pub fn decodeOggReader(allocator: Allocator, packets: *ogg.PacketReader, header: []const u8, sink: pcm_output.Sink) !pcm_output.Format {
+    const head = try opus_fmt.OpusHead.parse(header);
+    if (@backingInt(head.mapping_family) > 1) return AudioError.UnsupportedFormat;
+    const tags = try packets.readPacket(true) orelse return AudioError.TruncatedData;
+    if (!std.mem.eql(u8, tags, "OpusTags")) return AudioError.InvalidHeader;
+    const gain: f32 = @floatCast(math.pow(f64, 10.0, @as(f64, head.getOutputGainDb()) / 20.0));
+    return decodePacketsTo(allocator, head.channels, .{ .skip = head.pre_skip }, gain, packets, sink);
 }

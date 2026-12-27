@@ -400,6 +400,13 @@ pub fn decodeCompressedReader(allocator: std.mem.Allocator, input: *std.Io.Reade
     return switch (AudioFormat.fromMagicBytes(try input.peek(12))) {
         .mp3 => codecs.mp3.decodeReader(allocator, input, sink),
         .flac => flac.decodeReader(allocator, input, sink),
+        .ogg, .opus => blk: {
+            var packets = ogg.PacketReader{ .input = input, .allocator = allocator };
+            defer packets.deinit();
+            const head = try packets.next() orelse return AudioError.InvalidHeader;
+            if (std.mem.startsWith(u8, head, "OpusHead")) break :blk codecs.opus.decodeOggReader(allocator, &packets, head, sink);
+            break :blk codecs.vorbis.decodeOggReader(allocator, &packets, head, sink);
+        },
         .aac => codecs.aac.decodeAdtsReader(allocator, input, sink),
         else => AudioError.UnsupportedFormat,
     };
@@ -1062,6 +1069,8 @@ test "forward-only input matches every PCM bit with split headers and stops on c
         @embedFile("fixtures/tone.mp3"),
         @embedFile("fixtures/tone.aac"),
         @embedFile("fixtures/tone.flac"),
+        @embedFile("fixtures/tone.ogg"),
+        @embedFile("fixtures/tone.opus"),
     }) |bytes| {
         var owned = try Audio.loadFromMemory(a, bytes);
         defer owned.deinit();

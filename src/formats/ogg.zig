@@ -738,3 +738,85 @@ test "packet iterator follows continued packets across multiplexed pages" {
     try std.testing.expect(try iter.next() == null);
     try std.testing.expectEqual(17, iter.last_granule.?);
 }
+
+/// Read one logical stream without buffering the page body. Retain only
+/// the lacing table and the packet currently crossing page boundaries.
+pub const PacketReader = struct {
+    input: *std.Io.Reader,
+    allocator: std.mem.Allocator,
+    serial: ?u32 = null,
+    sequence: u32 = 0,
+    end: ?usize = null,
+    eos: bool = false,
+    table: [255]u8 = undefined,
+    index: usize = 0,
+    count: usize = 0,
+    packet: std.ArrayList(u8) = .empty,
+
+    pub fn deinit(self: *PacketReader) void {
+        self.packet.deinit(self.allocator);
+    }
+
+    fn page(self: *PacketReader, continued: bool) !bool {
+        while (!self.eos and try @import("../core/encoded.zig").more(self.input)) {
+            var h: [27]u8 = undefined;
+            try self.input.readSliceAll(&h);
+            if (!std.mem.eql(u8, h[0..4], "OggS") or h[4] != 0) return AudioError.InvalidHeader;
+            const flags: PageFlags = @bitCast(h[5]);
+            const serial = std.mem.readInt(u32, h[14..18], .little);
+            const seq = std.mem.readInt(u32, h[18..22], .little);
+            const laces = self.table[0..h[26]];
+            try self.input.readSliceAll(laces);
+            if (self.serial == null and flags.bos and laces.len > 0 and laces[0] >= 8) {
+                const magic = try self.input.peek(8);
+                if (std.mem.eql(u8, magic, "OpusHead") or std.mem.startsWith(u8, magic, "\x01vorbis")) {
+                    self.serial = serial;
+                    self.sequence = seq;
+                }
+            }
+            if (self.serial != serial) {
+                var size: usize = 0;
+                for (laces) |v| size += v;
+                try self.input.discardAll(size);
+                continue;
+            }
+            if (seq != self.sequence or continued != flags.continuation) return AudioError.InvalidFrameData;
+            self.sequence +%= 1;
+            self.eos = flags.eos;
+            const granule = std.mem.readInt(i64, h[6..14], .little);
+            if (flags.eos and granule >= 0) self.end = std.math.cast(usize, granule) orelse return AudioError.InvalidFrameData;
+            if (laces.len == 0) continue;
+            self.count = laces.len;
+            self.index = 0;
+            return true;
+        }
+        if (continued) return AudioError.TruncatedData;
+        return false;
+    }
+
+    /// Metadata can span arbitrarily many pages. Only its signature matters.
+    pub fn readPacket(self: *PacketReader, metadata: bool) !?[]const u8 {
+        self.packet.clearRetainingCapacity();
+        var continued = false;
+        while (true) {
+            if (self.index == self.count and !try self.page(continued)) return null;
+            var size: usize = 0;
+            while (self.index < self.count) {
+                const n = self.table[self.index];
+                self.index += 1;
+                size += n;
+                continued = n == 255;
+                if (!continued) break;
+            }
+            const keep = if (metadata) @min(8 - self.packet.items.len, size) else size;
+            if (self.packet.items.len + keep > 16 * 1024 * 1024) return error.PacketTooLarge;
+            try self.input.readSliceAll(try self.packet.addManyAsSlice(self.allocator, keep));
+            try self.input.discardAll(size - keep);
+            if (!continued) return self.packet.items;
+        }
+    }
+
+    pub fn next(self: *PacketReader) !?[]const u8 {
+        return self.readPacket(false);
+    }
+};
