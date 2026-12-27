@@ -15,6 +15,18 @@ High-performance, zero-dependency pure-Zig audio codec, DSP, FFT, resampler, and
 
 ## Incremental decoding
 
+Call `audio.decodeCompressedReader(allocator, &reader.interface, sink)` for
+a forward-only source. Use a buffered `std.Io.Reader` with at least 12 bytes
+of capacity. The reader can deliver arbitrarily short reads. It consumes
+FLAC, MP3, ADTS AAC, Ogg Opus or Vorbis, WebM with unlaced Opus blocks, and
+fast-start or fragmented MP4 with forward-ordered audio. No total byte limit
+applies. Individual Ogg packets, MP4 indexes and MP4 access units are limited
+to 16 MiB each. WebM track entries and Opus blocks are limited to 1 MiB each.
+An MP4 index after the media or a backward offset returns `error.SeekRequired`.
+For seekable MP4 files, use `audio.codecs.aac.decodeM4aFile(allocator, &reader, sink)`
+with a positional `std.Io.File.Reader`. For AIFF or AIFC, `audio.AiffHeader.read`
+leaves the reader at the first sound frame.
+
 Call `audio.decodeCompressed(allocator, encoded_bytes, sink)` for FLAC, MP3, Ogg Vorbis,
 Ogg Opus, WebM Opus, ADTS AAC and MP4/M4A AAC, ALAC or PCM. The encoded container
 must remain available during the call. It can be a read-only memory mapping.
