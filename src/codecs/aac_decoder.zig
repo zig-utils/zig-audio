@@ -2291,11 +2291,12 @@ const Mp4Stream = struct {
         // A size-zero mdat extends to EOF, leaving no space for a later moov.
         if (end == math.maxInt(u64)) return AudioError.InvalidHeader;
         try options.check();
-        if (self.saved == null) self.saved = .{
-            .file = try options.create(self.a),
-            .base = self.position,
-            .end = self.position,
-        };
+        if (self.saved == null) {
+            // Finish the fallible open before assigning the optional. A partial
+            // result location would let readMovie close an uninitialized handle.
+            const file = try options.create(self.a);
+            self.saved = .{ .file = file, .base = self.position, .end = self.position };
+        }
         const saved = &self.saved.?;
         while (self.position < end) {
             try options.check();
@@ -2532,4 +2533,24 @@ fn readMovie(a: Allocator, input: *std.Io.Reader, file: ?*std.Io.File.Reader, pi
         }
         try stream.skipTo(b.end);
     }
+}
+
+test "late MP4 leaves replay storage unowned when opening the directory fails" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const missing = try std.fs.path.join(a, &.{ root, "missing" });
+    defer a.free(missing);
+    var input = std.Io.Reader.fixed("payload");
+    var stream = Mp4Stream{
+        .a = a,
+        .input = &input,
+        .pipe = .{ .io = io, .temp_dir = missing },
+    };
+    try std.testing.expectError(error.FileNotFound, stream.saveMedia(7));
+    try std.testing.expect(stream.saved == null);
+    try std.testing.expectEqual(0, stream.position);
 }
