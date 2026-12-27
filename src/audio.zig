@@ -400,13 +400,7 @@ pub fn decodeCompressedReader(allocator: std.mem.Allocator, input: *std.Io.Reade
     return switch (AudioFormat.fromMagicBytes(try input.peek(12))) {
         .mp3 => codecs.mp3.decodeReader(allocator, input, sink),
         .flac => flac.decodeReader(allocator, input, sink),
-        .ogg, .opus => blk: {
-            var packets = ogg.PacketReader{ .input = input, .allocator = allocator };
-            defer packets.deinit();
-            const head = try packets.next() orelse return AudioError.InvalidHeader;
-            if (std.mem.startsWith(u8, head, "OpusHead")) break :blk codecs.opus.decodeOggReader(allocator, &packets, head, sink);
-            break :blk codecs.vorbis.decodeOggReader(allocator, &packets, head, sink);
-        },
+        .ogg, .opus => ogg.decodeLinks(allocator, input, sink, true),
         .webm => blk: {
             var blocks = matroska.OpusBlocks{ .input = input, .allocator = allocator };
             defer blocks.deinit();
@@ -1291,5 +1285,28 @@ test "ALAC reproduces independent signed PCM vectors across zero runs and frames
                 try std.testing.expectEqual(expected, sample);
             }
         }
+    }
+}
+
+test "chained Ogg resets granules and validates CRC and final page" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ @embedFile("fixtures/tone.ogg"), @embedFile("fixtures/tone.opus") }) |bytes| {
+        const data = try std.mem.concat(a, u8, &.{ bytes, bytes });
+        defer a.free(data);
+        var probe = BlockProbe{};
+        _ = try decodeCompressed(a, bytes, probe.sink());
+        const count = probe.frames;
+        probe.frames = 0;
+        _ = try decodeCompressed(a, data, probe.sink());
+        try std.testing.expectEqual(count * 2, probe.frames);
+        var buf: [29]u8 = undefined;
+        var source = ShortReader.init(&buf, data, 3);
+        probe.frames = 0;
+        _ = try decodeCompressedReader(a, &source.interface, probe.sink());
+        try std.testing.expectEqual(count * 2, probe.frames);
+        const last = std.mem.lastIndexOf(u8, data, "OggS").?;
+        try std.testing.expectError(error.TruncatedData, decodeCompressed(a, data[0..last], probe.sink()));
+        data[last + 22] ^= 1;
+        try std.testing.expectError(error.InvalidFrameData, decodeCompressed(a, data, probe.sink()));
     }
 }

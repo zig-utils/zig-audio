@@ -4158,17 +4158,8 @@ pub fn decodeOggOpus(allocator: Allocator, data: []const u8) !AudioFrame {
 }
 
 pub fn decodeOggOpusTo(allocator: Allocator, data: []const u8, sink: pcm_output.Sink) !pcm_output.Format {
-    var packets = try ogg.PacketIterator.init(allocator, data, "OpusHead");
-    defer packets.deinit();
-    const head = try opus_fmt.OpusHead.parse(try packets.next() orelse return AudioError.InvalidFormat);
-    if (@backingInt(head.mapping_family) > 1) return AudioError.UnsupportedFormat;
-    _ = try packets.next(); // OpusTags
-    var trim = pcm_output.Trim{ .skip = head.pre_skip };
-    if (packets.last_granule) |last| {
-        if (last >= head.pre_skip) trim.remaining = last - head.pre_skip;
-    }
-    const gain: f32 = @floatCast(math.pow(f64, 10.0, @as(f64, head.getOutputGainDb()) / 20.0));
-    return decodePacketsTo(allocator, head.channels, trim, gain, &packets, sink);
+    var input = std.Io.Reader.fixed(data);
+    return ogg.decodeLinks(allocator, &input, sink, true);
 }
 
 // ============================================================================

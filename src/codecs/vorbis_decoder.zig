@@ -1861,17 +1861,8 @@ pub fn decodeOgg(allocator: Allocator, data: []const u8) !AudioFrame {
 }
 
 pub fn decodeOggTo(allocator: Allocator, data: []const u8, sink: pcm_output.Sink) !pcm_output.Format {
-    var packets = try ogg.PacketIterator.init(allocator, data, "\x01vorbis");
-    defer packets.deinit();
-    const id = try parseIdentification(try packets.next() orelse return AudioError.InvalidHeader);
-    try validateCommentHeader(try packets.next() orelse return AudioError.InvalidHeader);
-    var decoder = blk: {
-        var setup = try parseSetup(allocator, try packets.next() orelse return AudioError.InvalidHeader, id);
-        errdefer setup.deinit();
-        break :blk try VorbisDecoder.initWithSetup(allocator, setup);
-    };
-    defer decoder.deinit();
-    return decodePackets(allocator, &decoder, &packets, sink);
+    var input = std.Io.Reader.fixed(data);
+    return ogg.decodeLinks(allocator, &input, sink, true);
 }
 
 pub fn decodeOggReader(allocator: Allocator, packets: *ogg.PacketReader, header: []const u8, sink: pcm_output.Sink) !pcm_output.Format {

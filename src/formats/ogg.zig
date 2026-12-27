@@ -561,7 +561,11 @@ pub const OggPageWriter = struct {
 const OGG_CRC_POLY: u32 = 0x04C11DB7;
 
 fn computeOggCrc(data: []const u8) u32 {
-    var crc: u32 = 0;
+    return extendCrc(0, data);
+}
+
+fn extendCrc(initial: u32, data: []const u8) u32 {
+    var crc = initial;
 
     for (data) |byte| {
         // Skip the CRC field itself (bytes 22-25)
@@ -719,6 +723,7 @@ pub const PacketIterator = struct {
             const part = self.body[0..n];
             self.body = self.body[n..];
             if (complete and self.pending.items.len == 0) return part;
+            if (part.len > 16 * 1024 * 1024 - self.pending.items.len) return error.PacketTooLarge;
             try self.pending.appendSlice(self.allocator, part);
             if (complete) return self.pending.items;
         }
@@ -748,6 +753,9 @@ pub const PacketReader = struct {
     sequence: u32 = 0,
     end: ?usize = null,
     eos: bool = false,
+    crc: u32 = 0,
+    expected_crc: u32 = 0,
+    require_eos: bool = true,
     table: [255]u8 = undefined,
     index: usize = 0,
     count: usize = 0,
@@ -785,12 +793,18 @@ pub const PacketReader = struct {
             self.eos = flags.eos;
             const granule = std.mem.readInt(i64, h[6..14], .little);
             if (flags.eos and granule >= 0) self.end = std.math.cast(usize, granule) orelse return AudioError.InvalidFrameData;
-            if (laces.len == 0) continue;
+            self.expected_crc = std.mem.readInt(u32, h[22..26], .little);
+            @memset(h[22..26], 0);
+            self.crc = extendCrc(extendCrc(0, &h), laces);
+            if (laces.len == 0) {
+                if (self.crc != self.expected_crc) return AudioError.InvalidFrameData;
+                continue;
+            }
             self.count = laces.len;
             self.index = 0;
             return true;
         }
-        if (continued) return AudioError.TruncatedData;
+        if (continued or (self.require_eos and self.serial != null and !self.eos)) return AudioError.TruncatedData;
         return false;
     }
 
@@ -810,8 +824,18 @@ pub const PacketReader = struct {
             }
             const keep = if (metadata) @min(8 - self.packet.items.len, size) else size;
             if (self.packet.items.len + keep > 16 * 1024 * 1024) return error.PacketTooLarge;
-            try self.input.readSliceAll(try self.packet.addManyAsSlice(self.allocator, keep));
-            try self.input.discardAll(size - keep);
+            const part = try self.packet.addManyAsSlice(self.allocator, keep);
+            try self.input.readSliceAll(part);
+            self.crc = extendCrc(self.crc, part);
+            var rest = size - keep;
+            while (rest != 0) {
+                if (self.input.bufferedLen() == 0) try self.input.fillMore();
+                const n = @min(rest, self.input.bufferedLen());
+                self.crc = extendCrc(self.crc, self.input.buffered()[0..n]);
+                self.input.toss(n);
+                rest -= n;
+            }
+            if (self.index == self.count and self.crc != self.expected_crc) return AudioError.InvalidFrameData;
             if (!continued) return self.packet.items;
         }
     }
@@ -820,3 +844,33 @@ pub const PacketReader = struct {
         return self.readPacket(false);
     }
 };
+
+const pcm = @import("../core/pcm_sink.zig");
+
+/// Each sequential link has independent headers, granules and predictor state.
+/// Ignore multiplexed streams while a selected link is active.
+pub fn decodeLinks(a: std.mem.Allocator, input: *std.Io.Reader, sink: pcm.Sink, require_eos: bool) !pcm.Format {
+    const Output = struct {
+        target: pcm.Sink,
+        format: ?pcm.Format = null,
+        fn write(ctx: *anyopaque, samples: []const f32, format: pcm.Format) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.format) |prev| if (!std.meta.eql(prev, format)) return AudioError.UnsupportedFormat;
+            self.format = format;
+            try self.target.write(samples, format);
+        }
+    };
+    var dst = Output{ .target = sink };
+    const output = pcm.Sink{ .context = &dst, .writeFn = Output.write };
+    while (try @import("../core/encoded.zig").more(input)) {
+        var packets = PacketReader{ .allocator = a, .input = input, .require_eos = require_eos };
+        defer packets.deinit();
+        const head = try packets.next() orelse break;
+        if (std.mem.startsWith(u8, head, "OpusHead")) {
+            _ = try @import("../codecs/opus_decoder.zig").decodeOggReader(a, &packets, head, output);
+        } else {
+            _ = try @import("../codecs/vorbis_decoder.zig").decodeOggReader(a, &packets, head, output);
+        }
+    }
+    return dst.format orelse AudioError.InvalidHeader;
+}
