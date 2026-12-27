@@ -1,6 +1,6 @@
 {
   "name": "zig-audio",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency pure-Zig audio codec, DSP, FFT, resampler, and capture library with C99 ABI and Bun FFI",
   "license": "MIT",
   "repository": {

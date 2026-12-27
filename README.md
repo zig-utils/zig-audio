@@ -13,6 +13,22 @@ High-performance, zero-dependency pure-Zig audio codec, DSP, FFT, resampler, and
 - Zig `0.17.1`. `pantry install` provides it from `deps.yaml`.
 - Bun 1.3.14 or newer, for the TypeScript/FFI binding and its tests.
 
+## Incremental decoding
+
+Call `audio.decodeCompressed(allocator, encoded_bytes, sink)` for FLAC, MP3, Ogg Vorbis,
+Ogg Opus, WebM Opus, ADTS AAC and MP4/M4A AAC, ALAC or PCM. The encoded container
+must remain available during the call. It can be a read-only memory mapping.
+
+`audio.PcmSink` takes a context pointer and a `writeFn` of type
+`*const fn (*anyopaque, []const f32, audio.PcmFormat) anyerror!void`.
+Each callback receives complete frames of interleaved native floats and a format
+with `channels` and `sample_rate`. Consume or copy the samples before returning.
+An error stops decoding immediately. A later failure can occur after earlier
+blocks have been delivered. Decoder scratch depends on the codec, headers and
+largest packet or frame. The caller controls how much output to retain.
+
+Use `audio.Audio.loadFromMemory` when you need an owned full recording.
+
 ## Testing
 
 ```sh

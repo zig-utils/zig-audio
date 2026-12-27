@@ -1,6 +1,6 @@
 .{
     .name = .zig_audio,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0x21b6efb4085284d1,
     .minimum_zig_version = "0.17.1",
 

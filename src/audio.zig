@@ -802,7 +802,7 @@ pub const VERSION = struct {
     pub const PATCH: u32 = 0;
 
     pub fn string() []const u8 {
-        return "0.1.0";
+        return "0.1.1";
     }
 };
 
