@@ -22,7 +22,21 @@ FLAC, MP3, ADTS AAC, Ogg Opus or Vorbis, WebM with unlaced Opus blocks, and
 fast-start or fragmented MP4 with forward-ordered audio. No total byte limit
 applies. Individual Ogg packets, MP4 indexes and MP4 access units are limited
 to 16 MiB each. WebM track entries and Opus blocks are limited to 1 MiB each.
-An MP4 index after the media or a backward offset returns `error.SeekRequired`.
+The forward-only reader returns `error.SeekRequired` for a trailing MP4 index
+or a backward offset.
+
+For non-seekable MP4 that may have a trailing index, opt in to temporary
+storage with `audio.codecs.aac.decodeM4aPipe(allocator, input, options, sink)`.
+Pass a buffered `*std.Io.Reader` and `Mp4PipeOptions` with `.io`, an optional
+`.temp_dir` path (defaults to `/tmp` on POSIX and `TEMP` on Windows) and an
+optional atomic `.cancelled` flag. Only media payloads preceding the movie
+index are written to disk. Decoding can begin once the index arrives.
+The private file is unlinked before writing on POSIX or opened with
+delete-on-close on Windows. The decoder closes it on every exit, including
+callback errors, cancellation and truncated input. Cancellation flags are
+checked between reads and packets. Use cancellable I/O to interrupt a blocked
+read. Forward-ordered input uses no scratch file.
+
 For seekable MP4 files, use `audio.codecs.aac.decodeM4aFile(allocator, &reader, sink)`
 with a positional `std.Io.File.Reader`. For AIFF or AIFC, `audio.AiffHeader.read`
 leaves the reader at the first sound frame.
