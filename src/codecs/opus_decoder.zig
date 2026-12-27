@@ -3677,6 +3677,11 @@ const ParsedPacket = struct {
     frames: [48]FrameSpan,
 };
 
+pub fn packetSamples(data: []const u8) !usize {
+    const packet = try parseOpusPacket(data);
+    return opusFrameSamples(packet.toc) * packet.frame_count;
+}
+
 fn parseOpusPacket(data: []const u8) !ParsedPacket {
     if (data.len == 0) return AudioError.TruncatedData;
     const toc = data[0];
@@ -4146,7 +4151,18 @@ pub fn decodePacketsTo(allocator: Allocator, channels: u8, bounds: pcm_output.Tr
             if (packets.end) |end| trim.remaining = end -| (position + trim.skip);
             position += count;
         }
-        const samples = trim.apply(buf[0 .. count * channels], channels);
+        var raw = buf[0 .. count * channels];
+        if (@TypeOf(packets) == *@import("../formats/matroska.zig").OpusBlocks) {
+            var silence: [4096]f32 = @splat(0);
+            var gap = packets.gap;
+            while (gap != 0) {
+                const n: usize = @intCast(@min(gap, silence.len / channels));
+                try sink.write(silence[0 .. n * channels], format);
+                gap -= n;
+            }
+            raw = packets.trim.apply(raw, channels);
+        }
+        const samples = trim.apply(raw, channels);
         for (samples) |*sample| sample.* = math.clamp(sample.* * gain, -1.0, 1.0);
         try sink.write(samples, format);
     }

@@ -406,7 +406,7 @@ pub fn decodeCompressedReader(allocator: std.mem.Allocator, input: *std.Io.Reade
             var blocks = matroska.OpusBlocks{ .input = input, .allocator = allocator };
             defer blocks.deinit();
             try blocks.findTrack();
-            break :blk codecs.opus.decodePacketsTo(allocator, blocks.channels, .{ .skip = blocks.skip }, 1, &blocks, sink);
+            break :blk codecs.opus.decodePacketsTo(allocator, blocks.channels, .{ .skip = blocks.skip }, blocks.gain, &blocks, sink);
         },
         .m4a, .alac => codecs.aac.decodeM4aReader(allocator, input, sink),
         .aac => codecs.aac.decodeAdtsReader(allocator, input, sink),
@@ -415,14 +415,8 @@ pub fn decodeCompressedReader(allocator: std.mem.Allocator, input: *std.Io.Reade
 }
 
 fn decodeWebmTo(allocator: std.mem.Allocator, data: []const u8, sink: pcm_output.Sink) !pcm_output.Format {
-    var reader = try MatroskaReader.fromMemory(allocator, data);
-    defer reader.deinit();
-    if (reader.codec != .opus) return AudioError.UnsupportedFormat;
-    var blocks = matroska.BlockIterator.init(data, reader.cluster_offset);
-    const start = blocks;
-    if (try blocks.next() == null) return AudioError.InvalidFormat;
-    blocks = start;
-    return codecs.opus.decodePacketsTo(allocator, reader.channels, .{ .skip = 312 }, 1.0, &blocks, sink);
+    var reader = std.Io.Reader.fixed(data);
+    return decodeCompressedReader(allocator, &reader, sink);
 }
 
 /// Audio file for simple operations
@@ -1009,7 +1003,7 @@ test "compressed blocks match owned output and propagate consumer errors" {
         .{ .bytes = @embedFile("fixtures/tone.ogg"), .frames = 14912 },
         .{ .bytes = @embedFile("fixtures/tone.opus"), .frames = 14880 },
         .{ .bytes = @embedFile("fixtures/tone.pcm.mov"), .frames = 14880 },
-        .{ .bytes = @embedFile("fixtures/tone.webm"), .frames = 15048 },
+        .{ .bytes = @embedFile("fixtures/tone.webm"), .frames = 14880 },
     };
     const a = std.testing.allocator;
     for (cases) |case| {
