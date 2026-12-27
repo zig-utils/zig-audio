@@ -78,6 +78,7 @@ pub const Resampler = struct {
         // Allocate history buffer
         const history_size = base_taps * channels;
         const history = try allocator.alloc(f32, history_size);
+        errdefer allocator.free(history);
         @memset(history, 0);
 
         // Pre-compute windowed low-pass sinc table for high/best quality (256 sub-phases per tap)
@@ -437,4 +438,14 @@ test "Resampler anti-aliasing rejects 14 kHz tone when downsampling 48k -> 16k" 
     for (out_buf[start..end]) |v| energy += @as(f64, v) * @as(f64, v);
     const rms = @sqrt(energy / @as(f64, @floatFromInt(end - start)));
     try std.testing.expect(rms < 0.01);
+}
+
+test "Resampler releases partially initialized filter state" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var filter = try Resampler.init(a, 96000, 16000, 1, .best);
+            defer filter.deinit();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
