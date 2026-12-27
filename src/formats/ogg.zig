@@ -82,7 +82,7 @@ pub const OggPage = struct {
         const serial_number = std.mem.readInt(u32, data[14..18], .little);
         const page_number = std.mem.readInt(u32, data[18..22], .little);
         const crc = std.mem.readInt(u32, data[22..26], .little);
-        const segment_count = data[26];
+        const segment_count: usize = data[26];
 
         if (data.len < 27 + segment_count) return AudioError.TruncatedData;
 
@@ -104,7 +104,7 @@ pub const OggPage = struct {
             .serial_number = serial_number,
             .page_number = page_number,
             .crc = crc,
-            .segment_count = segment_count,
+            .segment_count = @intCast(segment_count),
             .segment_table = segment_table,
             .data = data[header_size..][0..data_size],
             .total_size = header_size + data_size,
@@ -659,3 +659,68 @@ test "OGG page writer uses allocator-explicit storage" {
     try std.testing.expect(page.isLastPage());
     try std.testing.expectEqualStrings("home", page.data);
 }
+
+/// Iterate one logical Ogg stream. Only packets crossing a page need scratch space.
+/// A returned slice is valid until the next call.
+pub const PacketIterator = struct {
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    serial: u32,
+    last_granule: ?usize,
+    laces: []const u8 = &.{},
+    body: []const u8 = &.{},
+    pending: std.ArrayList(u8) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, data: []const u8, signature: []const u8) !PacketIterator {
+        if (!isOgg(data)) return AudioError.InvalidFormat;
+        var serial: ?u32 = null;
+        var granule: ?usize = null;
+        var rest = data;
+        // Read page headers first so end trimming never needs a PCM backlog.
+        while (rest.len >= 27) {
+            const page = OggPage.parse(rest) catch |e| switch (e) {
+                AudioError.TruncatedData, AudioError.SyncLost => break,
+                else => return e,
+            };
+            rest = rest[page.total_size..];
+            if (serial == null and std.mem.startsWith(u8, page.data, signature)) serial = page.serial_number;
+            if (serial == page.serial_number and page.granule_position >= 0) {
+                granule = std.math.cast(usize, page.granule_position) orelse return AudioError.InvalidFrameData;
+            }
+        }
+        return .{ .allocator = allocator, .data = data, .serial = serial orelse return AudioError.InvalidHeader, .last_granule = granule };
+    }
+
+    pub fn deinit(self: *PacketIterator) void {
+        self.pending.deinit(self.allocator);
+    }
+
+    pub fn next(self: *PacketIterator) !?[]const u8 {
+        self.pending.clearRetainingCapacity();
+        while (true) {
+            while (self.laces.len == 0) {
+                const page = OggPage.parse(self.data) catch return null;
+                self.data = self.data[page.total_size..];
+                if (self.serial != page.serial_number) continue;
+                self.laces = page.segment_table;
+                self.body = page.data;
+            }
+            var n: usize = 0;
+            var complete = false;
+            while (self.laces.len > 0) {
+                const len = self.laces[0];
+                self.laces = self.laces[1..];
+                n += len;
+                if (len < 255) {
+                    complete = true;
+                    break;
+                }
+            }
+            const part = self.body[0..n];
+            self.body = self.body[n..];
+            if (complete and self.pending.items.len == 0) return part;
+            try self.pending.appendSlice(self.allocator, part);
+            if (complete) return self.pending.items;
+        }
+    }
+};

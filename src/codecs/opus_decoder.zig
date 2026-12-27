@@ -4120,140 +4120,50 @@ pub const OpusDecoder = struct {
 // High-Level Decoders: Raw Packets & Ogg Opus
 // ============================================================================
 
-fn buildOpusAudioFrame(
-    allocator: Allocator,
-    interleaved: []const f32,
-    channels: u8,
-    pre_skip: usize,
-    max_output_frames: ?usize,
-    gain: f32,
-) !AudioFrame {
-    const ch: usize = channels;
-    const total_frames = if (ch > 0) interleaved.len / ch else 0;
-    const start_frame = @min(pre_skip, total_frames);
-    var avail_frames = total_frames - start_frame;
-    if (max_output_frames) |limit| {
-        avail_frames = @min(avail_frames, limit);
-    }
+const pcm_output = @import("../core/pcm_sink.zig");
 
-    var af = try AudioFrame.init(allocator, @intCast(avail_frames), .f32le, channels, FS);
-    errdefer af.deinit();
-
-    const start_sample = start_frame * ch;
-    const sample_count = avail_frames * ch;
-    for (0..sample_count) |i| {
-        const v = math.clamp(interleaved[start_sample + i] * gain, -1.0, 1.0);
-        const bits: u32 = @bitCast(v);
-        std.mem.writeInt(u32, af.data[i * 4 ..][0..4], bits, .little);
-    }
-    return af;
+pub fn decodePackets(allocator: Allocator, channels: u8, pre_skip: u16, packets: []const []const u8) !AudioFrame {
+    var output = pcm_output.Collector{ .allocator = allocator };
+    defer output.deinit();
+    var iter = pcm_output.PacketSlice{ .packets = packets };
+    const format = try decodePacketsTo(allocator, channels, .{ .skip = pre_skip }, 1.0, &iter, output.sink());
+    return output.finish(format);
 }
 
-/// Decode a sequence of raw Opus packets (e.g. from WebM/Matroska or RTP)
-/// at 48 kHz, trimming `pre_skip` samples from the start.
-pub fn decodePackets(
-    allocator: Allocator,
-    channels: u8,
-    pre_skip: u16,
-    packets: []const []const u8,
-) !AudioFrame {
+pub fn decodePacketsTo(allocator: Allocator, channels: u8, bounds: pcm_output.Trim, gain: f32, packets: anytype, sink: pcm_output.Sink) !pcm_output.Format {
     if (channels < 1 or channels > MAX_CHANNELS) return AudioError.UnsupportedChannelCount;
-
     var decoder = try OpusDecoder.init(allocator, FS, channels);
     defer decoder.deinit();
-
-    var all_pcm: std.ArrayList(f32) = .empty;
-    defer all_pcm.deinit(allocator);
-
-    const ch_usize: usize = channels;
-    const pkt_buf = try allocator.alloc(f32, MAX_FRAME_SIZE * ch_usize);
-    defer allocator.free(pkt_buf);
-
-    for (packets) |pkt| {
+    const format = pcm_output.Format{ .channels = channels, .sample_rate = FS };
+    const buf = try allocator.alloc(f32, MAX_FRAME_SIZE * @as(usize, channels));
+    defer allocator.free(buf);
+    var trim = bounds;
+    while (try packets.next()) |pkt| {
         if (pkt.len == 0) continue;
-        const samples_per_ch = try decoder.core.decodePacket(pkt, pkt_buf);
-        try all_pcm.appendSlice(allocator, pkt_buf[0 .. samples_per_ch * ch_usize]);
+        const count = try decoder.core.decodePacket(pkt, buf);
+        const samples = trim.apply(buf[0 .. count * channels], channels);
+        for (samples) |*sample| sample.* = math.clamp(sample.* * gain, -1.0, 1.0);
+        try sink.write(samples, format);
     }
-
-    return buildOpusAudioFrame(allocator, all_pcm.items, channels, pre_skip, null, 1.0);
+    return format;
 }
 
-/// Decode an Ogg Opus file into an interleaved 48 kHz f32le AudioFrame,
-/// applying OpusHead pre-skip, output gain, and last granule end-padding trim.
 pub fn decodeOggOpus(allocator: Allocator, data: []const u8) !AudioFrame {
-    if (!ogg.isOgg(data)) return AudioError.InvalidFormat;
+    return pcm_output.collect(allocator, data, decodeOggOpusTo);
+}
 
-    // Extract packets from the first logical Ogg bitstream (handling multi-page packets).
-    var packets: std.ArrayList([]u8) = .empty;
-    defer {
-        for (packets.items) |p| allocator.free(p);
-        packets.deinit(allocator);
-    }
-
-    var pending: std.ArrayList(u8) = .empty;
-    defer pending.deinit(allocator);
-
-    var serial: ?u32 = null;
-    var last_granule: i64 = -1;
-    var offset: usize = 0;
-
-    while (offset + 27 <= data.len) {
-        const page = ogg.OggPage.parse(data[offset..]) catch break;
-        if (serial == null) serial = page.serial_number;
-        const ours = page.serial_number == serial.?;
-
-        var body_pos: usize = 0;
-        for (page.segment_table) |seg_len| {
-            if (body_pos + seg_len > page.data.len) break;
-            if (ours) {
-                try pending.appendSlice(allocator, page.data[body_pos .. body_pos + seg_len]);
-            }
-            body_pos += seg_len;
-            if (ours and seg_len < 255) {
-                const pkt = try pending.toOwnedSlice(allocator);
-                try packets.append(allocator, pkt);
-            }
-        }
-
-        if (ours and page.granule_position >= 0) {
-            last_granule = page.granule_position;
-        }
-        offset += page.total_size;
-    }
-
-    if (packets.items.len == 0) return AudioError.InvalidFormat;
-
-    const head = try opus_fmt.OpusHead.parse(packets.items[0]);
-    if (head.channels < 1 or head.channels > MAX_CHANNELS) return AudioError.UnsupportedChannelCount;
+pub fn decodeOggOpusTo(allocator: Allocator, data: []const u8, sink: pcm_output.Sink) !pcm_output.Format {
+    var packets = try ogg.PacketIterator.init(allocator, data, "OpusHead");
+    defer packets.deinit();
+    const head = try opus_fmt.OpusHead.parse(try packets.next() orelse return AudioError.InvalidFormat);
     if (@backingInt(head.mapping_family) > 1) return AudioError.UnsupportedFormat;
-
-    var decoder = try OpusDecoder.init(allocator, FS, head.channels);
-    defer decoder.deinit();
-
-    var all_pcm: std.ArrayList(f32) = .empty;
-    defer all_pcm.deinit(allocator);
-
-    const ch_usize: usize = head.channels;
-    const pkt_buf = try allocator.alloc(f32, MAX_FRAME_SIZE * ch_usize);
-    defer allocator.free(pkt_buf);
-
-    // Packet 0 is OpusHead, Packet 1 is OpusTags, audio packets start at index 2.
-    if (packets.items.len > 2) {
-        for (packets.items[2..]) |pkt| {
-            if (pkt.len == 0) continue;
-            const samples_per_ch = try decoder.core.decodePacket(pkt, pkt_buf);
-            try all_pcm.appendSlice(allocator, pkt_buf[0 .. samples_per_ch * ch_usize]);
-        }
+    _ = try packets.next(); // OpusTags
+    var trim = pcm_output.Trim{ .skip = head.pre_skip };
+    if (packets.last_granule) |last| {
+        if (last >= head.pre_skip) trim.remaining = last - head.pre_skip;
     }
-
-    const gain_db = head.getOutputGainDb();
-    const gain: f32 = @floatCast(math.pow(f64, 10.0, @as(f64, gain_db) / 20.0));
-    const max_frames: ?usize = if (last_granule >= @as(i64, head.pre_skip))
-        @intCast(@as(u64, @intCast(last_granule)) - head.pre_skip)
-    else
-        null;
-
-    return buildOpusAudioFrame(allocator, all_pcm.items, head.channels, head.pre_skip, max_frames, gain);
+    const gain: f32 = @floatCast(math.pow(f64, 10.0, @as(f64, head.getOutputGainDb()) / 20.0));
+    return decodePacketsTo(allocator, head.channels, trim, gain, &packets, sink);
 }
 
 // ============================================================================

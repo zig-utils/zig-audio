@@ -25,7 +25,8 @@ const MAX_MAPPINGS = 64;
 const MAX_MODES = 64;
 const MAX_VQ_VALUES: usize = 4_000_000;
 const VORBIS_SIGNATURE = "vorbis";
-const OGG_MAGIC = "OggS";
+const ogg = @import("../formats/ogg.zig");
+const pcm_output = @import("../core/pcm_sink.zig");
 
 // ============================================================================
 // LSB-First Vorbis Bitstream Reader
@@ -1855,156 +1856,31 @@ fn readPartition(
 // Ogg Container Extraction & Full Ogg/Vorbis Decoding
 // ============================================================================
 
-const OggPackets = struct {
-    packets: std.ArrayList([]u8),
-    last_granule: i64,
-    allocator: Allocator,
-
-    fn deinit(self: *OggPackets) void {
-        for (self.packets.items) |pkt| self.allocator.free(pkt);
-        self.packets.deinit(self.allocator);
-    }
-};
-
-fn extractOggVorbisPackets(allocator: Allocator, data: []const u8) !OggPackets {
-    var packets: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (packets.items) |pkt| allocator.free(pkt);
-        packets.deinit(allocator);
-    }
-
-    var pending: std.ArrayList(u8) = .empty;
-    defer pending.deinit(allocator);
-
-    var target_serial: ?u32 = null;
-    var last_granule: i64 = -1;
-    var offset: usize = 0;
-
-    while (offset + 27 <= data.len) {
-        if (!std.mem.eql(u8, data[offset..][0..4], OGG_MAGIC)) {
-            if (packets.items.len == 0) return AudioError.InvalidFormat;
-            break;
-        }
-        const version = data[offset + 4];
-        if (version != 0) return AudioError.UnsupportedFormat;
-
-        const flags = data[offset + 5];
-        const is_bos = (flags & 0x02) != 0;
-        const granule = std.mem.readInt(i64, data[offset + 6 ..][0..8], .little);
-        const serial = std.mem.readInt(u32, data[offset + 14 ..][0..4], .little);
-        const seg_count: usize = data[offset + 26];
-
-        if (offset + 27 + seg_count > data.len) break;
-        const seg_table = data[offset + 27 ..][0..seg_count];
-
-        var body_size: usize = 0;
-        for (seg_table) |s| body_size += s;
-
-        const body_start = offset + 27 + seg_count;
-        if (body_start + body_size > data.len) break;
-        const body = data[body_start .. body_start + body_size];
-
-        // Select the Vorbis logical stream (handling multiplexed Ogg streams cleanly).
-        if (target_serial == null) {
-            if (is_bos and seg_count > 0 and isVorbisIdentification(body[0..@min(seg_table[0], body.len)])) {
-                target_serial = serial;
-            } else if (!is_bos) {
-                target_serial = serial;
-            }
-        }
-
-        const ours = if (target_serial) |ts| serial == ts else false;
-        if (ours) {
-            var pos: usize = 0;
-            for (seg_table) |seg_len| {
-                const len: usize = seg_len;
-                try pending.appendSlice(allocator, body[pos .. pos + len]);
-                pos += len;
-                if (seg_len < 255) {
-                    const pkt = try pending.toOwnedSlice(allocator);
-                    errdefer allocator.free(pkt);
-                    try packets.append(allocator, pkt);
-                    pending = .empty;
-                }
-            }
-            if (granule >= 0) {
-                last_granule = granule;
-            }
-        }
-
-        offset = body_start + body_size;
-    }
-
-    return OggPackets{
-        .packets = packets,
-        .last_granule = last_granule,
-        .allocator = allocator,
-    };
+pub fn decodeOgg(allocator: Allocator, data: []const u8) !AudioFrame {
+    return pcm_output.collect(allocator, data, decodeOggTo);
 }
 
-/// Extract Ogg packets from `OggS` pages (including multi-page spanning packets)
-/// and decode the complete Vorbis I stream into an interleaved `.f32le` `AudioFrame`.
-pub fn decodeOgg(allocator: Allocator, data: []const u8) !AudioFrame {
-    if (data.len < 27 or !std.mem.eql(u8, data[0..4], OGG_MAGIC)) {
-        return AudioError.InvalidFormat;
-    }
-
-    var ogg_pkts = try extractOggVorbisPackets(allocator, data);
-    defer ogg_pkts.deinit();
-
-    if (ogg_pkts.packets.items.len < 3) {
-        return AudioError.InvalidHeader;
-    }
-
-    var decoder = try VorbisDecoder.initFromHeaders(
-        allocator,
-        ogg_pkts.packets.items[0],
-        ogg_pkts.packets.items[1],
-        ogg_pkts.packets.items[2],
-    );
+pub fn decodeOggTo(allocator: Allocator, data: []const u8, sink: pcm_output.Sink) !pcm_output.Format {
+    var packets = try ogg.PacketIterator.init(allocator, data, "\x01vorbis");
+    defer packets.deinit();
+    const id = try parseIdentification(try packets.next() orelse return AudioError.InvalidHeader);
+    try validateCommentHeader(try packets.next() orelse return AudioError.InvalidHeader);
+    var decoder = blk: {
+        var setup = try parseSetup(allocator, try packets.next() orelse return AudioError.InvalidHeader, id);
+        errdefer setup.deinit();
+        break :blk try VorbisDecoder.initWithSetup(allocator, setup);
+    };
     defer decoder.deinit();
-
-    const channels: usize = decoder.setup.channels;
-    const sample_rate = decoder.setup.sample_rate;
-    const max_block_floats: usize = @as(usize, decoder.setup.blocksize[1]) * channels;
-
-    const pkt_scratch = try allocator.alloc(f32, max_block_floats);
-    defer allocator.free(pkt_scratch);
-
-    var decoded: std.ArrayList(f32) = .empty;
-    defer decoded.deinit(allocator);
-
-    var total_frames: usize = 0;
-    for (ogg_pkts.packets.items[3..]) |pkt| {
-        if (pkt.len == 0) continue;
-        const written = try decoder.decodePacket(pkt, pkt_scratch);
-        if (written == 0) continue;
-        try decoded.appendSlice(allocator, pkt_scratch[0..written]);
-        total_frames += written / channels;
+    const format = pcm_output.Format{ .channels = decoder.setup.channels, .sample_rate = decoder.setup.sample_rate };
+    const scratch = try allocator.alloc(f32, @as(usize, decoder.setup.blocksize[1]) * format.channels);
+    defer allocator.free(scratch);
+    var trim = pcm_output.Trim{ .remaining = packets.last_granule orelse std.math.maxInt(usize) };
+    while (try packets.next()) |packet| {
+        if (packet.len == 0) continue;
+        const written = try decoder.decodePacket(packet, scratch);
+        try sink.write(trim.apply(scratch[0..written], format.channels), format);
     }
-
-    const keep_frames: usize = if (ogg_pkts.last_granule >= 0)
-        @min(total_frames, @as(usize, @intCast(ogg_pkts.last_granule)))
-    else
-        total_frames;
-
-    const keep_floats = keep_frames * channels;
-    const raw_bytes = try allocator.alloc(u8, keep_floats * 4);
-    errdefer allocator.free(raw_bytes);
-
-    for (decoded.items[0..keep_floats], 0..) |sample, idx| {
-        const bits: u32 = @bitCast(sample);
-        std.mem.writeInt(u32, raw_bytes[idx * 4 ..][0..4], bits, .little);
-    }
-
-    return AudioFrame.initFromData(
-        allocator,
-        raw_bytes,
-        keep_frames,
-        .f32le,
-        @intCast(channels),
-        sample_rate,
-    );
+    return format;
 }
 
 // ============================================================================
