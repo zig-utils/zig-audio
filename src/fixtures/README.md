@@ -12,3 +12,10 @@ The fragmented fixture contains the original AAC packets in several movie fragme
 ```sh
 ffmpeg -i tone.m4a -map 0:a -c:a copy -movflags +empty_moov+default_base_moof -frag_duration 70000 tone.fragmented.m4a
 ```
+
+The predict-16 and predict-24 ALAC fixtures use 4801 frames at 16 kHz mono
+and 48 kHz stereo respectively. For zero-based frame i and channel c, write
+zero if i % 511 < 144, otherwise (i * (i + 17 + c * 12) % 65521 - 32760)
+times 1 or 243 respectively. Pack signed little-endian 16 or 24 bit PCM
+and encode with FFmpeg 9.0.2 using -c:a alac. The Zig test computes the
+expected samples directly from these integers.

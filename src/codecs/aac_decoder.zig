@@ -1704,7 +1704,6 @@ const AlacConfig = struct {
     mb: u8,
     kb: u8,
     channels: u8,
-    max_run: u16,
     sample_rate: u32,
 
     fn parse(cookie: []const u8) !AlacConfig {
@@ -1716,7 +1715,6 @@ const AlacConfig = struct {
             .mb = cookie[7],
             .kb = cookie[8],
             .channels = cookie[9],
-            .max_run = std.mem.readInt(u16, cookie[10..12], .big),
             .sample_rate = std.mem.readInt(u32, cookie[20..24], .big),
         };
     }
@@ -1737,7 +1735,6 @@ fn alacDynDecomp(
     pb: u32,
     mb_init: u32,
     kb: u32,
-    max_run: u32,
 ) !void {
     var history: u32 = mb_init;
     var sign_modifier: u32 = 0;
@@ -1780,7 +1777,7 @@ fn alacDynDecomp(
 
         // Unfold sign-magnitude to signed
         const signed_val: i32 = if ((value & 1) != 0)
-            -@as(i32, @intCast((value + 1) >> 1))
+            ~@as(i32, @intCast(value >> 1))
         else
             @as(i32, @intCast(value >> 1));
         out[i] = signExtend32(@bitCast(signed_val), chan_bits);
@@ -1819,10 +1816,13 @@ fn alacDynDecomp(
                     run_len = z_x * limit_z + (rem - 1);
                 }
             }
-            const actual_run = @min(@as(usize, run_len), num_samples - i);
+            if (run_len > num_samples - i) return AudioError.InvalidFrameData;
+            const actual_run: usize = run_len;
             @memset(out[i .. i + actual_run], 0);
             i += actual_run;
-            if (run_len < max_run) sign_modifier = 1;
+            // Only the 16-bit run escape suppresses the next sign modifier.
+            // The cookie's maxRun field can be zero even for compressed ALAC.
+            if (run_len < 0xffff) sign_modifier = 1;
             history = 0;
         }
     }
@@ -1886,7 +1886,9 @@ fn alacUnpcBlock(
                 const diff = top -% out[i - num_active + j];
                 const sgn: i32 = if (diff > 0) 1 else if (diff < 0) -1 else 0;
                 coefs_in[num_active - 1 - j] +%= @intCast(sgn);
-                val -%= ((diff *% sgn) >> den_shift) *% @as(i32, @intCast(j + 1));
+                // For a negative residual the adjustment must also be
+                // negative before the arithmetic shift, preserving rounding.
+                val -%= ((diff *% -sgn) >> den_shift) *% @as(i32, @intCast(j + 1));
             }
         }
     }
@@ -2000,7 +2002,7 @@ fn decodeAlacFrames(
                     const pbuf = if (c == 0) pred_buf0 else pred_buf1;
                     const obuf = if (c == 0) out_buf0 else out_buf1;
                     const pb_eff = (@as(u32, cfg.pb) * pb_factors[c]) >> 2;
-                    try alacDynDecomp(&bits, pbuf, num_samples, chan_bits, pb_eff, cfg.mb, cfg.kb, cfg.max_run);
+                    try alacDynDecomp(&bits, pbuf, num_samples, chan_bits, pb_eff, cfg.mb, cfg.kb);
                     alacUnpcBlock(pbuf, obuf, num_samples, coefs[c][0..num_coefs[c]], den_shifts[c], chan_bits, modes[c]);
                 }
 

@@ -1275,3 +1275,21 @@ test "late MP4 preserves offsets across multiple media boxes under a fixed memor
     var iter = tmp.dir.iterate();
     try std.testing.expect(try iter.next(io_context) == null);
 }
+
+test "ALAC reproduces independent signed PCM vectors across zero runs and frames" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ @embedFile("fixtures/predict-16.m4a"), @embedFile("fixtures/predict-24.m4a") }, 1..) |bytes, channel_count| {
+        var owned = try Audio.loadFromMemory(a, bytes);
+        defer owned.deinit();
+        try std.testing.expectEqual(4801, owned.totalSamples());
+        const pcm = owned.frames.items[0].data;
+        for (0..4801) |i| {
+            for (0..channel_count) |c| {
+                const signal: i32 = if (i % 511 < 144) 0 else @as(i32, @intCast(i * (i + 17 + c * 12) % 65521)) - 32760;
+                const sample: f32 = @bitCast(std.mem.readInt(u32, pcm[(i * channel_count + c) * 4 ..][0..4], .little));
+                const expected = @as(f32, @floatFromInt(signal)) * (if (channel_count == 1) @as(f32, 1.0 / 32768.0) else @as(f32, 243.0 / 8388608.0));
+                try std.testing.expectEqual(expected, sample);
+            }
+        }
+    }
+}
