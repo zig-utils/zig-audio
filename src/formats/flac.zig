@@ -545,28 +545,20 @@ pub fn isFlac(data: []const u8) bool {
 
 /// Full pure-Zig FLAC bitstream reader (MSB-first).
 const BitReader = struct {
-    data: []const u8,
-    byte_pos: usize = 0,
-    bit_pos: u4 = 0, // 0..7, next bit to read from MSB
-
-    fn remainingBits(self: *const BitReader) usize {
-        if (self.byte_pos >= self.data.len) return 0;
-        return (self.data.len - self.byte_pos) * 8 - @as(usize, self.bit_pos);
-    }
+    input: *std.Io.Reader,
+    current: u8 = 0,
+    bit_pos: u4 = 0,
 
     fn alignToByte(self: *BitReader) void {
-        if (self.bit_pos != 0) {
-            self.bit_pos = 0;
-            self.byte_pos += 1;
-        }
+        self.bit_pos = 0;
     }
 
     fn readByte(self: *BitReader) !u8 {
         self.alignToByte();
-        if (self.byte_pos >= self.data.len) return AudioError.TruncatedData;
-        const b = self.data[self.byte_pos];
-        self.byte_pos += 1;
-        return b;
+        return self.input.takeByte() catch |e| switch (e) {
+            error.EndOfStream => AudioError.TruncatedData,
+            else => e,
+        };
     }
 
     fn readBits(self: *BitReader, n: u6) !u64 {
@@ -575,18 +567,17 @@ const BitReader = struct {
         var out: u64 = 0;
         var left: u6 = n;
         while (left > 0) {
-            if (self.byte_pos >= self.data.len) return AudioError.TruncatedData;
+            if (self.bit_pos == 0) self.current = try self.readByte();
             const avail: u6 = @intCast(8 - @as(u8, self.bit_pos));
             const take: u6 = @min(left, avail);
             const shift: u3 = @intCast(avail - take);
             const mask: u8 = if (take == 8) 0xFF else (@as(u8, 1) << @intCast(take)) - 1;
-            const bits: u8 = (self.data[self.byte_pos] >> shift) & mask;
+            const bits: u8 = (self.current >> shift) & mask;
             out = (out << take) | bits;
             left -= take;
             self.bit_pos += @intCast(take);
             if (self.bit_pos >= 8) {
                 self.bit_pos = 0;
-                self.byte_pos += 1;
             }
         }
         return out;
@@ -606,14 +597,13 @@ const BitReader = struct {
     fn readUnaryZeros(self: *BitReader) !u32 {
         var count: u32 = 0;
         while (true) {
-            if (self.byte_pos >= self.data.len) return AudioError.TruncatedData;
-            const b = self.data[self.byte_pos];
+            if (self.bit_pos == 0) self.current = try self.readByte();
+            const b = self.current;
             const shift: u3 = @intCast(7 - self.bit_pos);
             const bit = (b >> shift) & 1;
             self.bit_pos += 1;
             if (self.bit_pos >= 8) {
                 self.bit_pos = 0;
-                self.byte_pos += 1;
             }
             if (bit == 1) return count;
             count += 1;
@@ -786,18 +776,38 @@ pub fn decodeTo(allocator: std.mem.Allocator, data: []const u8, sink: pcm_output
     var reader = try FlacReader.initReader(allocator, data, false);
     defer reader.deinit();
 
-    const default_sr = reader.getSampleRate();
-    const default_ch = reader.getChannels();
-    const default_bps = reader.getBitsPerSample();
-    if (default_sr == 0 or default_ch == 0 or default_ch > 8 or default_bps == 0 or default_bps > 32) {
-        return AudioError.InvalidHeader;
-    }
+    var input = std.Io.Reader.fixed(data[reader.audio_data_start..]);
+    return decodeFrames(allocator, &input, reader.stream_info, sink);
+}
 
-    var br = BitReader{ .data = data, .byte_pos = reader.audio_data_start };
+/// Consume FLAC metadata without retaining pictures, comments or seek tables.
+pub fn decodeReader(allocator: std.mem.Allocator, input: *std.Io.Reader, sink: pcm_output.Sink) !pcm_output.Format {
+    if (!std.mem.eql(u8, try input.take(4), "fLaC")) return AudioError.InvalidHeader;
+    const first = try input.takeByte();
+    if (first & 127 != 0 or try input.takeInt(u24, .big) != 34) return AudioError.InvalidHeader;
+    var info_bytes: [34]u8 = undefined;
+    try input.readSliceAll(&info_bytes);
+    const info = try StreamInfo.parse(&info_bytes);
+    var last = first & 128 != 0;
+    while (!last) {
+        const kind = try input.takeByte();
+        last = kind & 128 != 0;
+        if (kind & 127 == 127 or kind & 127 == 0) return AudioError.InvalidHeader;
+        try input.discardAll(try input.takeInt(u24, .big));
+    }
+    return decodeFrames(allocator, input, info, sink);
+}
+
+fn decodeFrames(allocator: std.mem.Allocator, input: *std.Io.Reader, info: StreamInfo, sink: pcm_output.Sink) !pcm_output.Format {
+    const default_sr = info.sample_rate;
+    const default_ch = info.getChannelCount();
+    const default_bps = @as(u8, info.bits_per_sample) + 1;
+    if (default_sr == 0 or default_ch == 0 or default_ch > 8 or default_bps > 32) return AudioError.InvalidHeader;
+    var br = BitReader{ .input = input };
     const format = pcm_output.Format{ .sample_rate = default_sr, .channels = default_ch };
     var out_samples: [8192]f32 = undefined;
 
-    const max_bs: usize = @max(@as(usize, reader.stream_info.max_block_size), 4096);
+    const max_bs: usize = @max(@as(usize, info.max_block_size), 4096);
 
     var ch_bufs: [8][]i64 = undefined;
     var alloc_ch: usize = 0;
@@ -810,21 +820,17 @@ pub fn decodeTo(allocator: std.mem.Allocator, data: []const u8, sink: pcm_output
     const scale_denom: f64 = @floatFromInt(@as(u64, 1) << @intCast(default_bps - 1));
     var total_frames_decoded: u64 = 0;
 
-    while (br.remainingBits() >= 48) {
-        br.alignToByte();
-        if (br.byte_pos + 4 > data.len) break;
-        // Check 14-bit sync code 0x3FFE
-        if (data[br.byte_pos] != 0xFF or (data[br.byte_pos + 1] & 0xFC) != 0xF8) {
+    while (true) {
+        const sync = input.takeByte() catch |e| switch (e) {
+            error.EndOfStream => break,
+            else => return e,
+        };
+        if (sync != 0xff or (try br.readByte() & 0xfc) != 0xf8) {
             if (total_frames_decoded > 0) break;
             return AudioError.SyncLost;
         }
-
-        const b0 = try br.readByte();
-        const b1 = try br.readByte();
         const b2 = try br.readByte();
         const b3 = try br.readByte();
-        _ = b0;
-        _ = b1;
         const bs_code: u4 = @truncate((b2 >> 4) & 0x0F);
         const sr_code: u4 = @truncate(b2 & 0x0F);
         const ch_assign: u4 = @truncate((b3 >> 4) & 0x0F);
@@ -912,9 +918,8 @@ pub fn decodeTo(allocator: std.mem.Allocator, data: []const u8, sink: pcm_output
 
         // Frame footer: zero-pad to byte boundary + 16-bit CRC
         br.alignToByte();
-        if (br.byte_pos + 2 <= data.len) {
-            br.byte_pos += 2;
-        }
+        _ = try br.readByte();
+        _ = try br.readByte();
 
         var start: usize = 0;
         while (start < block_size) {
