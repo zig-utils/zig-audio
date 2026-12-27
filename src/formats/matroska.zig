@@ -489,3 +489,105 @@ test "Matroska detection" {
     const not_mkv = [_]u8{ 0x00, 0x00, 0x00, 0x00 };
     try std.testing.expect(!isMatroska(&not_mkv));
 }
+
+/// A forward EBML cursor. Master elements are entered in wire order so
+/// unknown-sized live Segments and Clusters never require lookahead.
+pub const OpusBlocks = struct {
+    input: *std.Io.Reader,
+    allocator: Allocator,
+    buffer: std.ArrayList(u8) = .empty,
+    track: u64 = 0,
+    channels: u8 = 0,
+    skip: u16 = 312,
+
+    const Element = struct { id: u32, size: ?u64 };
+
+    pub fn deinit(self: *OpusBlocks) void {
+        self.buffer.deinit(self.allocator);
+    }
+
+    fn element(self: *OpusBlocks) !?Element {
+        if (!try @import("../core/encoded.zig").more(self.input)) return null;
+        const id = readEbmlId(try self.vint(4), 0) orelse return AudioError.InvalidHeader;
+        const size = readEbmlSize(try self.vint(8), 0) orelse return AudioError.InvalidHeader;
+        return .{ .id = id.val, .size = if (size.unknown) null else size.val };
+    }
+
+    fn vint(self: *OpusBlocks, max: usize) ![]const u8 {
+        const first = try self.input.peekByte();
+        const n = @as(usize, @clz(first)) + 1;
+        if (n > max) return AudioError.InvalidHeader;
+        return self.input.take(n);
+    }
+
+    fn payload(self: *OpusBlocks, n: u64) ![]const u8 {
+        if (n > 1024 * 1024) return error.PacketTooLarge;
+        try self.buffer.resize(self.allocator, @intCast(n));
+        try self.input.readSliceAll(self.buffer.items);
+        return self.buffer.items;
+    }
+
+    fn inspectTrack(self: *OpusBlocks, data: []const u8) !void {
+        var pos: usize = 0;
+        var number: u64 = 0;
+        var opus = false;
+        var config: ?[]const u8 = null;
+        while (pos < data.len) {
+            const id = readEbmlId(data, pos) orelse return AudioError.InvalidHeader;
+            const n = readEbmlSize(data, id.next) orelse return AudioError.InvalidHeader;
+            if (n.unknown or n.val > data.len - n.next) return AudioError.InvalidHeader;
+            pos = n.next + @as(usize, @intCast(n.val));
+            const field = data[n.next..pos];
+            switch (id.val) {
+                0xd7 => {
+                    if (field.len > 8) return AudioError.InvalidHeader;
+                    for (field) |v| number = (number << 8) | v;
+                },
+                CODEC_ID_ID => opus = std.mem.eql(u8, field, "A_OPUS"),
+                0x63a2 => config = field,
+                else => {},
+            }
+        }
+        if (!opus) return;
+        if (number == 0) return AudioError.InvalidHeader;
+        const head = try @import("opus.zig").OpusHead.parse(config orelse return AudioError.InvalidHeader);
+        if (@backingInt(head.mapping_family) > 1) return AudioError.UnsupportedFormat;
+        self.track = number;
+        self.channels = head.channels;
+        self.skip = head.pre_skip;
+    }
+
+    pub fn findTrack(self: *OpusBlocks) !void {
+        while (try self.element()) |e| switch (e.id) {
+            SEGMENT_ID, TRACKS_ID => continue,
+            TRACK_ENTRY_ID => {
+                try self.inspectTrack(try self.payload(e.size orelse return AudioError.InvalidHeader));
+                if (self.track != 0) return;
+            },
+            CLUSTER_ID => break,
+            else => try self.input.discardAll64(e.size orelse return AudioError.InvalidHeader),
+        };
+        return AudioError.UnsupportedCodec;
+    }
+
+    pub fn next(self: *OpusBlocks) !?[]const u8 {
+        while (try self.element()) |e| {
+            if (e.id == CLUSTER_ID or e.id == 0xa0) continue;
+            const size = e.size orelse return AudioError.InvalidHeader;
+            if (e.id != 0xa3 and e.id != 0xa1) {
+                try self.input.discardAll64(size);
+                continue;
+            }
+            const track = readEbmlSize(try self.vint(8), 0) orelse return AudioError.InvalidHeader;
+            if (size <= track.next + 3) return AudioError.InvalidFrameData;
+            if (track.val != self.track) {
+                try self.input.discardAll64(size - track.next);
+                continue;
+            }
+            const flags = (try self.input.take(3))[2];
+            if (flags & 6 != 0) return AudioError.UnsupportedFormat;
+            return try self.payload(size - track.next - 3);
+        }
+        return null;
+    }
+};

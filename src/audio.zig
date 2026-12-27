@@ -407,6 +407,12 @@ pub fn decodeCompressedReader(allocator: std.mem.Allocator, input: *std.Io.Reade
             if (std.mem.startsWith(u8, head, "OpusHead")) break :blk codecs.opus.decodeOggReader(allocator, &packets, head, sink);
             break :blk codecs.vorbis.decodeOggReader(allocator, &packets, head, sink);
         },
+        .webm => blk: {
+            var blocks = matroska.OpusBlocks{ .input = input, .allocator = allocator };
+            defer blocks.deinit();
+            try blocks.findTrack();
+            break :blk codecs.opus.decodePacketsTo(allocator, blocks.channels, .{ .skip = blocks.skip }, 1, &blocks, sink);
+        },
         .aac => codecs.aac.decodeAdtsReader(allocator, input, sink),
         else => AudioError.UnsupportedFormat,
     };
@@ -1071,6 +1077,7 @@ test "forward-only input matches every PCM bit with split headers and stops on c
         @embedFile("fixtures/tone.flac"),
         @embedFile("fixtures/tone.ogg"),
         @embedFile("fixtures/tone.opus"),
+        @embedFile("fixtures/tone.webm"),
     }) |bytes| {
         var owned = try Audio.loadFromMemory(a, bytes);
         defer owned.deinit();
