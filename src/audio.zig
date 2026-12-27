@@ -1049,6 +1049,12 @@ test "compressed FLAC decoding uses fixed scratch across repeated blocks" {
     var probe = BlockProbe{};
     _ = try decodeCompressed(fixed.allocator(), input, probe.sink());
     try std.testing.expectEqual(14880 * repeats, probe.frames);
+    fixed.reset();
+    var buf: [509]u8 = undefined;
+    var stream = ShortReader.init(&buf, input, 113);
+    probe = .{};
+    _ = try decodeCompressedReader(fixed.allocator(), &stream.interface, probe.sink());
+    try std.testing.expectEqual(14880 * repeats, probe.frames);
 }
 
 const ShortReader = struct {
@@ -1132,5 +1138,24 @@ test "forward-only MP4 reads fast-start tables and fragments and identifies late
             _ = try decodeCompressedReader(a, &fragmented.interface, probe.sink());
             try std.testing.expectEqual(owned.totalSamples(), probe.frames);
         }
+    }
+}
+
+test "forward-only decoding rejects incomplete packets without swallowing sink errors" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        @embedFile("fixtures/tone.mp3"),
+        @embedFile("fixtures/tone.aac"),
+        @embedFile("fixtures/tone.flac"),
+        @embedFile("fixtures/tone.ogg"),
+        @embedFile("fixtures/tone.opus"),
+    }) |bytes| {
+        var buf: [12]u8 = undefined;
+        var reader = ShortReader.init(&buf, bytes[0 .. bytes.len - 1], 11);
+        var probe = BlockProbe{};
+        if (decodeCompressedReader(a, &reader.interface, probe.sink())) |_| return error.ExpectedTruncation else |failure| {
+            try std.testing.expect(failure == error.TruncatedData or failure == error.EndOfStream);
+        }
+        try std.testing.expect(probe.frames > 0);
     }
 }
