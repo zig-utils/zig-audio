@@ -724,3 +724,17 @@ pub const PacketIterator = struct {
         }
     }
 };
+
+test "packet iterator follows continued packets across multiplexed pages" {
+    const first = "OggS" ++ [_]u8{ 0, 2 } ++ @as([8]u8, @splat(0)) ++ [_]u8{1} ++ @as([11]u8, @splat(0)) ++ [_]u8{ 1, 255 } ++ "OpusHead" ++ @as([247]u8, @splat(42));
+    const other = "OggS" ++ @as([10]u8, @splat(0)) ++ [_]u8{2} ++ @as([11]u8, @splat(0)) ++ [_]u8{ 1, 1, 9 };
+    const last = "OggS" ++ [_]u8{ 0, 5, 17 } ++ @as([7]u8, @splat(0)) ++ [_]u8{1} ++ @as([11]u8, @splat(0)) ++ [_]u8{ 2, 1, 2, 3, 4, 5 };
+    var iter = try PacketIterator.init(std.testing.allocator, first ++ other ++ last, "OpusHead");
+    defer iter.deinit();
+    const packet = (try iter.next()).?;
+    try std.testing.expectEqual(256, packet.len);
+    try std.testing.expectEqual(3, packet[255]);
+    try std.testing.expectEqualSlices(u8, &.{ 4, 5 }, (try iter.next()).?);
+    try std.testing.expect(try iter.next() == null);
+    try std.testing.expectEqual(17, iter.last_granule.?);
+}
