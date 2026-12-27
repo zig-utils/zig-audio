@@ -159,6 +159,53 @@ pub const AiffHeader = struct {
 
     const Self = @This();
 
+    /// Stop exactly at the first sound frame, skipping other chunks in place.
+    pub fn read(input: *std.Io.Reader) !Self {
+        if (input.buffer.len < 12) return error.BufferTooSmall;
+        const form = try input.take(12);
+        if (!isAiff(form)) return AudioError.InvalidHeader;
+        const aifc = std.mem.eql(u8, form[8..12], &AIFC_MAGIC);
+        var result = std.mem.zeroes(Self);
+        result.is_aifc = aifc;
+        var offset: u64 = 12;
+        var found = false;
+        while (true) {
+            const id = (try input.takeArray(4)).*;
+            const size: u64 = try input.takeInt(u32, .big);
+            offset += 8;
+            if (std.mem.eql(u8, &id, &SSND_CHUNK)) {
+                if (!found) return error.SeekRequired;
+                if (size < 8) return AudioError.InvalidHeader;
+                result.block_offset = try input.takeInt(u32, .big);
+                result.block_size = try input.takeInt(u32, .big);
+                if (result.block_offset > size - 8) return AudioError.InvalidHeader;
+                result.data_size = @intCast(size - 8 - result.block_offset);
+                result.data_offset = offset + 8 + result.block_offset;
+                try input.discardAll(result.block_offset);
+                return result;
+            }
+            var used: usize = 0;
+            if (std.mem.eql(u8, &id, &COMM_CHUNK)) {
+                used = if (aifc) 22 else 18;
+                if (size < used) return AudioError.InvalidHeader;
+                var bytes: [22]u8 = undefined;
+                try input.readSliceAll(bytes[0..used]);
+                result.setCommon(bytes[0..used]);
+                found = true;
+            }
+            try input.discardAll64(size + size % 2 - used);
+            offset += size + size % 2;
+        }
+    }
+
+    fn setCommon(self: *Self, data: []const u8) void {
+        self.channels = std.mem.readInt(i16, data[0..2], .big);
+        self.num_frames = std.mem.readInt(u32, data[2..6], .big);
+        self.bits_per_sample = std.mem.readInt(i16, data[6..8], .big);
+        self.sample_rate = extendedToDouble(data[8..18].*);
+        if (self.is_aifc) self.compression_type = data[18..22].*;
+    }
+
     /// Get sample format
     pub fn getSampleFormat(self: Self) ?SampleFormat {
         if (self.is_aifc) {
@@ -285,23 +332,15 @@ pub const AiffReader = struct {
         const min_size: u32 = if (self.header.is_aifc) 22 else 18;
         if (size < min_size) return AudioError.InvalidHeader;
 
-        self.header.channels = std.mem.readInt(i16, self.data[self.pos..][0..2], .big);
-        self.header.num_frames = std.mem.readInt(u32, self.data[self.pos + 2 ..][0..4], .big);
-        self.header.bits_per_sample = std.mem.readInt(i16, self.data[self.pos + 6 ..][0..2], .big);
-
-        // Sample rate is 80-bit extended precision
-        self.header.sample_rate = extendedToDouble(self.data[self.pos + 8 ..][0..10].*);
-
-        if (self.header.is_aifc and size >= 22) {
-            self.header.compression_type = self.data[self.pos + 18 ..][0..4].*;
-        }
+        if (size > self.data.len - self.pos) return AudioError.TruncatedData;
+        self.header.setCommon(self.data[self.pos..][0..size]);
 
         self.pos += size;
         if (size % 2 != 0) self.pos += 1;
     }
 
     fn parseSsndChunk(self: *Self, size: u32) !void {
-        if (size < 8) return AudioError.InvalidHeader;
+        if (size < 8 or size > self.data.len - self.pos) return AudioError.InvalidHeader;
 
         self.header.block_offset = std.mem.readInt(u32, self.data[self.pos..][0..4], .big);
         self.header.block_size = std.mem.readInt(u32, self.data[self.pos + 4 ..][0..4], .big);
@@ -616,6 +655,12 @@ test "AIFF round-trip parses fixed-width COMM and SSND fields" {
 
     const encoded = try encode(allocator, &original);
     defer allocator.free(encoded);
+    var stream = std.Io.Reader.fixed(encoded);
+    const header = try AiffHeader.read(&stream);
+    try std.testing.expectEqual(8, header.num_frames);
+    try std.testing.expectEqual(44100, header.sample_rate);
+    try std.testing.expectEqual(stream.bufferedLen(), header.data_size);
+    try std.testing.expectEqual(stream.seek, header.data_offset);
     var decoded = try decode(allocator, encoded);
     defer decoded.deinit();
 
