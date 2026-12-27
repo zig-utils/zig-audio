@@ -1265,6 +1265,7 @@ pub fn decodeAdtsReader(allocator: Allocator, input: *std.Io.Reader, sink: pcm_o
 }
 
 fn decodeAdtsFrames(allocator: Allocator, first_hdr: ParsedAdts, frames: anytype, sink: pcm_output.Sink) !pcm_output.Format {
+    if (first_hdr.profile != 1) return AudioError.UnsupportedCodec;
     const sample_rate = tables.SAMPLE_RATES[first_hdr.sr_idx];
     const channels: u8 = if (first_hdr.ch_cfg < tables.CHANNEL_CONFIGS.len and tables.CHANNEL_CONFIGS[first_hdr.ch_cfg] > 0)
         tables.CHANNEL_CONFIGS[first_hdr.ch_cfg]
@@ -1310,9 +1311,8 @@ const Mp4AudioTrack = struct {
     stsc_entries: []const u8 = &.{},
     chunk_offsets: []const u8 = &.{},
     offset_width: usize = 4,
-    edit_media_time: i64 = 0,
-    edit_duration: u64 = 0,
-    has_edit: bool = false,
+    movie_scale: u32 = 0,
+    edits: []const u8 = &.{},
 };
 
 /// Walk stsc, stsz and stco/co64 in place. All table slices borrow the container.
@@ -1329,11 +1329,10 @@ const Mp4Iterator = struct {
 
     fn next(self: *Mp4Iterator) !?[]const u8 {
         const t = self.track;
-        if (t.sample_count == 0) {
-            if (self.stream) |stream| return stream.fragmentPacket(t.id);
-            return AudioError.TruncatedData;
+        if (self.sample >= t.sample_count) {
+            if (self.stream) |stream| if (stream.fragmented or t.sample_count == 0) return stream.fragmentPacket(t.id);
+            return null;
         }
-        if (self.sample >= t.sample_count) return null;
         if (self.left == 0) {
             const pos = self.chunk * t.offset_width;
             if (pos >= t.chunk_offsets.len) return AudioError.TruncatedData;
@@ -1354,7 +1353,7 @@ const Mp4Iterator = struct {
         const count = if (self.pcm and t.uniform_sample_size != 0) @min(self.left, t.sample_count - self.sample, @max(1, 65536 / size)) else 1;
         const n = count * size;
         if (n > math.maxInt(usize) - self.offset) return AudioError.TruncatedData;
-        const bytes = if (self.stream) |stream| try stream.readAt(self.offset, n) else blk: {
+        const bytes = if (self.data.len == 0) try self.stream.?.readAt(self.offset, n) else blk: {
             if (self.offset + n > self.data.len) return AudioError.TruncatedData;
             break :blk self.data[self.offset..][0..n];
         };
@@ -1616,32 +1615,7 @@ fn parseTrakForAudio(data: []const u8, start: usize, end: usize) !?Mp4AudioTrack
             var epos = box.data_start;
             while (readMp4Box(data, epos, box.box_end)) |ebox| {
                 if (std.mem.eql(u8, &ebox.box_type, "elst") and ebox.data_start + 8 <= ebox.box_end) {
-                    const ver = data[ebox.data_start];
-                    const entry_count = std.mem.readInt(u32, data[ebox.data_start + 4 ..][0..4], .big);
-                    var p = ebox.data_start + 8;
-                    for (0..entry_count) |_| {
-                        if (ver == 0) {
-                            if (p + 12 > ebox.box_end) break;
-                            const seg_dur = std.mem.readInt(u32, data[p..][0..4], .big);
-                            const media_time = std.mem.readInt(i32, data[p + 4 ..][0..4], .big);
-                            p += 12;
-                            if (media_time >= 0 and !track.has_edit) {
-                                track.edit_media_time = media_time;
-                                track.edit_duration = seg_dur;
-                                track.has_edit = true;
-                            }
-                        } else {
-                            if (p + 20 > ebox.box_end) break;
-                            const seg_dur = std.mem.readInt(u64, data[p..][0..8], .big);
-                            const media_time = std.mem.readInt(i64, data[p + 8 ..][0..8], .big);
-                            p += 20;
-                            if (media_time >= 0 and !track.has_edit) {
-                                track.edit_media_time = media_time;
-                                track.edit_duration = seg_dur;
-                                track.has_edit = true;
-                            }
-                        }
-                    }
+                    track.edits = data[ebox.data_start..ebox.box_end];
                 }
                 if (ebox.box_end <= epos) break;
                 epos = ebox.box_end;
@@ -2110,8 +2084,14 @@ pub fn decodeM4aTo(allocator: Allocator, data: []const u8, sink: pcm_output.Sink
     var pos: usize = 0;
     while (readMp4Box(data, pos, data.len)) |top| {
         if (std.mem.eql(u8, &top.box_type, "moov")) {
-            const track = try audioTrack(data[top.data_start..top.box_end]);
-            return decodeTrack(allocator, track, data, null, sink);
+            const movie = data[top.data_start..top.box_end];
+            const track = try audioTrack(movie);
+            var reader = std.Io.Reader.fixed(data[top.box_end..]);
+            var stream = Mp4Stream{ .a = allocator, .input = &reader, .position = top.box_end };
+            defer stream.packet.deinit(allocator);
+            defer stream.fragment.deinit(allocator);
+            stream.defaults(movie, track.id);
+            return decodeTrack(allocator, track, data, &stream, sink);
         }
         pos = top.box_end;
     }
@@ -2122,14 +2102,89 @@ fn audioTrack(movie: []const u8) !Mp4AudioTrack {
     var pos: usize = 0;
     while (readMp4Box(movie, pos, movie.len)) |box| {
         if (std.mem.eql(u8, &box.box_type, "trak")) {
-            if (try parseTrakForAudio(movie, box.data_start, box.box_end)) |track| return track;
+            if (try parseTrakForAudio(movie, box.data_start, box.box_end)) |found| {
+                var track = found;
+                if (Mp4Stream.child(movie, "mvhd")) |header| {
+                    if (header.len < 16 or header[0] > 1) return AudioError.InvalidHeader;
+                    const at: usize = if (header[0] == 1) 20 else 12;
+                    if (header.len < at + 4) return AudioError.InvalidHeader;
+                    track.movie_scale = std.mem.readInt(u32, header[at..][0..4], .big);
+                }
+                return track;
+            }
         }
         pos = box.box_end;
     }
     return AudioError.InvalidFormat;
 }
 
-fn decodeTrack(allocator: Allocator, track: Mp4AudioTrack, data: []const u8, stream: ?*Mp4Stream, sink: pcm_output.Sink) !pcm_output.Format {
+// Map movie presentation intervals onto decoded PCM. Empty edits advance
+// the presentation clock without consuming media. Backward edits need seek.
+const Presentation = struct {
+    target: pcm_output.Sink,
+    track: *const Mp4AudioTrack,
+    source: u64 = 0,
+    ticks: u64 = 0,
+    from: u64 = 0,
+    left: u64 = 0,
+    index: usize = 0,
+
+    fn frames(t: u64, rate: u32, scale: u32) !u64 {
+        if (scale == 0) return AudioError.InvalidHeader;
+        return math.cast(u64, (@as(u128, t) * rate + scale / 2) / scale) orelse AudioError.InvalidHeader;
+    }
+    fn next(self: *Presentation, fmt: pcm_output.Format) !bool {
+        const e = self.track.edits;
+        if (e.len < 8 or e[0] > 1) return AudioError.InvalidHeader;
+        const stride: usize = if (e[0] == 1) 20 else 12;
+        const n = std.mem.readInt(u32, e[4..8], .big);
+        if (n > (e.len - 8) / stride) return AudioError.TruncatedData;
+        while (self.index < n) {
+            const entry = e[8 + self.index * stride ..][0..stride];
+            self.index += 1;
+            const duration: u64 = if (e[0] == 1) std.mem.readInt(u64, entry[0..8], .big) else std.mem.readInt(u32, entry[0..4], .big);
+            const at: i64 = if (e[0] == 1) std.mem.readInt(i64, entry[8..16], .big) else std.mem.readInt(i32, entry[4..8], .big);
+            if (std.mem.readInt(u32, entry[stride - 4 ..][0..4], .big) != 65536) return AudioError.UnsupportedFormat;
+            const start = try frames(self.ticks, fmt.sample_rate, self.track.movie_scale);
+            self.ticks = try math.add(u64, self.ticks, duration);
+            var count = try frames(self.ticks, fmt.sample_rate, self.track.movie_scale) - start;
+            if (at == -1) {
+                const zeros: [4096]f32 = @splat(0);
+                while (count != 0) {
+                    const take: usize = @intCast(@min(count, zeros.len / @as(usize, fmt.channels)));
+                    try self.target.write(zeros[0 .. take * fmt.channels], fmt);
+                    count -= take;
+                }
+                continue;
+            }
+            if (at < 0) return AudioError.InvalidHeader;
+            self.from = try frames(@intCast(at), fmt.sample_rate, self.track.timescale);
+            if (self.from < self.source) return error.SeekRequired;
+            self.left = if (duration == 0 and self.index == n) math.maxInt(u64) else count;
+            if (self.left != 0) return true;
+        }
+        return false;
+    }
+    fn write(ctx: *anyopaque, pcm: []const f32, fmt: pcm_output.Format) !void {
+        const self: *Presentation = @ptrCast(@alignCast(ctx));
+        var rest = pcm;
+        while (rest.len != 0) {
+            if (self.left == 0 and !try self.next(fmt)) return;
+            const skip: usize = @intCast(@min(rest.len / fmt.channels, self.from -| self.source));
+            self.source += skip;
+            rest = rest[skip * fmt.channels ..];
+            const count: usize = @intCast(@min(rest.len / fmt.channels, self.left));
+            try self.target.write(rest[0 .. count * fmt.channels], fmt);
+            rest = rest[count * fmt.channels ..];
+            self.source += count;
+            self.left -= count;
+        }
+    }
+};
+
+fn decodeTrack(allocator: Allocator, track: Mp4AudioTrack, data: []const u8, stream: ?*Mp4Stream, target: pcm_output.Sink) !pcm_output.Format {
+    var timeline = Presentation{ .track = &track, .target = target };
+    const sink = if (track.edits.len >= 8 and std.mem.readInt(u32, track.edits[4..8], .big) != 0) pcm_output.Sink{ .context = &timeline, .writeFn = Presentation.write } else target;
     if (track.codec == .unknown) return AudioError.UnsupportedCodec;
     if (track.sample_count == 0) {
         if (stream == null or track.id == 0) return AudioError.TruncatedData;
@@ -2152,11 +2207,7 @@ fn decodeTrack(allocator: Allocator, track: Mp4AudioTrack, data: []const u8, str
     if (track.asc_bytes) |asc_bytes| {
         const asc = try parseAudioSpecificConfig(asc_bytes);
         if (asc.frame_length_flag) return AudioError.UnsupportedFormat;
-        const supported_aot = switch (asc.audio_object_type) {
-            1, 2, 4, 5, 29 => true,
-            else => false,
-        };
-        if (!supported_aot) return AudioError.UnsupportedCodec;
+        if (asc.audio_object_type != 2 or asc.sbr_present or asc.ps_present or asc.depends_on_core_coder) return AudioError.UnsupportedCodec;
     }
 
     return decodeRawTo(allocator, track.sample_rate, track.channels, &frames, sink);
@@ -2270,6 +2321,7 @@ const Mp4Stream = struct {
     position: u64 = 0,
     packet: std.ArrayList(u8) = .empty,
     fragment: std.ArrayList(u8) = .empty,
+    fragmented: bool = false,
     default_size: u32 = 0,
     media_end: u64 = 0,
     runs: []const u8 = &.{},
@@ -2407,6 +2459,7 @@ const Mp4Stream = struct {
 
     fn defaults(self: *Mp4Stream, movie: []const u8, track_id: u32) void {
         const mvex = child(movie, "mvex") orelse return;
+        self.fragmented = true;
         var pos: usize = 0;
         while (readMp4Box(mvex, pos, mvex.len)) |b| {
             pos = b.box_end;
@@ -2530,7 +2583,7 @@ fn readMovie(a: Allocator, input: *std.Io.Reader, file: ?*std.Io.File.Reader, pi
         if (std.mem.eql(u8, &b.kind, "moov")) {
             try stream.readIndex(b.end, &movie);
             const track = try audioTrack(movie.items);
-            if (track.sample_count == 0) stream.defaults(movie.items, track.id);
+            stream.defaults(movie.items, track.id);
             return decodeTrack(a, track, &.{}, &stream, sink);
         }
         try stream.skipTo(b.end);

@@ -1003,7 +1003,7 @@ test "compressed blocks match owned output and propagate consumer errors" {
         .{ .bytes = @embedFile("fixtures/tone.aac"), .frames = 16384 },
         .{ .bytes = @embedFile("fixtures/tone.alac.m4a"), .frames = 14880 },
         .{ .bytes = @embedFile("fixtures/tone.flac"), .frames = 14880 },
-        .{ .bytes = @embedFile("fixtures/tone.m4a"), .frames = 16384 },
+        .{ .bytes = @embedFile("fixtures/tone.m4a"), .frames = 14880 },
         .{ .bytes = @embedFile("fixtures/tone.mp3"), .frames = 14880 },
         .{ .bytes = @embedFile("fixtures/tone.ogg"), .frames = 14912 },
         .{ .bytes = @embedFile("fixtures/tone.opus"), .frames = 14880 },
@@ -1133,9 +1133,13 @@ test "forward-only MP4 reads fast-start tables and fragments and identifies late
         try std.testing.expectEqual(owned.totalSamples(), probe.frames);
         if (i == 0) {
             var fragmented = ShortReader.init(&buf, @embedFile("fixtures/tone.fragmented.m4a"), 3);
-            probe.frames = 0;
+            var raw = try codecs.aac.decodeM4a(a, @embedFile("fixtures/tone.fragmented.m4a"));
+            defer raw.deinit();
+            try std.testing.expectEqual(16384, raw.data.len / (4 * @as(usize, owned.channels)));
+            try std.testing.expectEqualSlices(u8, raw.data[@as(usize, 4096) * owned.channels ..][0..owned.frames.items[0].data.len], owned.frames.items[0].data);
+            probe = .{ .expected = raw.data };
             _ = try codecs.aac.decodeM4aPipe(a, &fragmented.interface, no_disk, probe.sink());
-            try std.testing.expectEqual(owned.totalSamples(), probe.frames);
+            try std.testing.expectEqual(16384, probe.frames);
         }
     }
 }
