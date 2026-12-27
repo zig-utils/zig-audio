@@ -2279,7 +2279,12 @@ test "AAC silent raw frame decode" {
 
 /// Explicitly allow temporary storage for media preceding the movie index
 /// on a non-seekable input. No directory is opened for an indexed stream.
+pub const ReplayStats = struct { stored_bytes: u64 = 0, reads: u64 = 0 };
+
 pub const Mp4PipeOptions = struct {
+    /// Total file size including the extent headers. Unlimited unless set.
+    storage_limit: u64 = math.maxInt(u64),
+    stats: ?*ReplayStats = null,
     io: std.Io,
     temp_dir: ?[]const u8 = null,
     cancelled: ?*const std.atomic.Value(bool) = null,
@@ -2302,12 +2307,33 @@ pub const Mp4PipeOptions = struct {
     }
 };
 
-/// Keep original file offsets relative to the first mdat payload, including
-/// gaps between boxes. Offsets in stco and co64 need no rewriting.
+/// Store the extent directory alongside each payload. Only the current
+/// mapping and read-ahead block are resident, even for millions of boxes.
 const SavedMedia = struct {
     file: std.Io.File,
-    base: u64,
-    end: u64,
+    length: u64 = 0,
+    base: u64 = 0,
+    end: u64 = 0,
+    disk: u64 = 0,
+    cached: u64 = 0,
+    valid: usize = 0,
+
+    fn locate(self: *SavedMedia, options: Mp4PipeOptions, offset: u64) !void {
+        if (offset < self.base) {
+            self.disk = 0;
+            self.end = 0;
+        }
+        while (offset >= self.end) {
+            try options.check();
+            if (self.end != 0) self.disk += self.end - self.base;
+            var header: [16]u8 = undefined;
+            if (self.disk >= self.length or try self.file.readPositionalAll(options.io, &header, self.disk) != header.len) return AudioError.TruncatedData;
+            self.base = std.mem.readInt(u64, header[0..8], .little);
+            self.end = std.mem.readInt(u64, header[8..16], .little);
+            self.disk += header.len;
+        }
+        if (offset < self.base) return AudioError.TruncatedData;
+    }
 };
 
 /// Read absolute sample offsets in forward order. Only the movie index, one
@@ -2345,23 +2371,32 @@ const Mp4Stream = struct {
         // A size-zero mdat extends to EOF, leaving no space for a later moov.
         if (end == math.maxInt(u64)) return AudioError.InvalidHeader;
         try options.check();
+        const previous = if (self.saved) |saved| saved.length else 0;
+        if (options.storage_limit -| previous < 16 or end - self.position > options.storage_limit - previous - 16) return error.TemporaryStorageLimit;
         if (self.saved == null) {
             // Finish the fallible open before assigning the optional. A partial
             // result location would let readMovie close an uninitialized handle.
             const file = try options.create(self.a);
-            self.saved = .{ .file = file, .base = self.position, .end = self.position };
+            self.saved = .{ .file = file };
         }
         const saved = &self.saved.?;
+        var header: [16]u8 = undefined;
+        std.mem.writeInt(u64, header[0..8], self.position, .little);
+        std.mem.writeInt(u64, header[8..16], end, .little);
+        try saved.file.writePositionalAll(options.io, &header, saved.length);
+        saved.length += header.len;
+        if (options.stats) |stats| stats.stored_bytes = saved.length;
         while (self.position < end) {
             try options.check();
             if (self.input.bufferedLen() == 0) try self.input.fillMore();
             const n: usize = @intCast(@min(end - self.position, self.input.bufferedLen(), 65536));
             try options.check();
-            try saved.file.writePositionalAll(options.io, self.input.buffered()[0..n], self.position - saved.base);
+            try saved.file.writePositionalAll(options.io, self.input.buffered()[0..n], saved.length);
+            saved.length += n;
+            if (options.stats) |stats| stats.stored_bytes = saved.length;
             self.input.toss(n);
             self.position += n;
         }
-        saved.end = end;
     }
 
     fn box(self: *Mp4Stream) !Box {
@@ -2432,14 +2467,24 @@ const Mp4Stream = struct {
     fn readAt(self: *Mp4Stream, offset: u64, len: usize) ![]const u8 {
         if (len == 0 or len > 16 * 1024 * 1024) return error.PacketTooLarge;
         try self.check();
-        if (self.saved) |saved| {
+        if (self.saved) |*saved| {
             if (offset < self.position) {
-                if (offset < saved.base or offset >= saved.end or len > saved.end - offset) return AudioError.TruncatedData;
-                try self.packet.resize(self.a, len);
-                const n = try saved.file.readPositionalAll(self.pipe.?.io, self.packet.items, offset - saved.base);
-                if (n != len) return AudioError.TruncatedData;
-                return self.packet.items;
+                const options = self.pipe.?;
+                try saved.locate(options, offset);
+                if (len > saved.end - offset) return AudioError.TruncatedData;
+                const within = offset -| saved.cached;
+                if (offset >= saved.cached and within <= saved.valid and len <= saved.valid - within)
+                    return self.packet.items[@intCast(within)..][0..len];
+                const size: usize = @intCast(@min(saved.end - offset, @max(len, 32768)));
+                try self.packet.resize(self.a, size);
+                const n = try saved.file.readPositionalAll(options.io, self.packet.items, saved.disk + (offset - saved.base));
+                if (options.stats) |stats| stats.reads += 1;
+                if (n != size) return AudioError.TruncatedData;
+                saved.cached = offset;
+                saved.valid = n;
+                return self.packet.items[0..len];
             }
+            saved.valid = 0;
         }
         try self.skipTo(offset);
         try self.packet.resize(self.a, len);
@@ -2556,6 +2601,7 @@ pub fn decodeM4aReader(a: Allocator, input: *std.Io.Reader, sink: pcm_output.Sin
 /// Decode non-seekable MP4. Only mdat payloads before moov go to disk.
 /// Reading stops at the last required sample, without waiting for EOF.
 pub fn decodeM4aPipe(a: Allocator, input: *std.Io.Reader, options: Mp4PipeOptions, sink: pcm_output.Sink) !pcm_output.Format {
+    if (options.stats) |stats| stats.* = .{};
     return readMovie(a, input, null, options, sink);
 }
 

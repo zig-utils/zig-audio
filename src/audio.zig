@@ -1204,6 +1204,18 @@ test "late MP4 replays only saved media and closes scratch on success, errors an
         _ = try decode(a, &source.interface, opts, probe.sink());
         try std.testing.expectEqual(owned.totalSamples(), probe.frames);
 
+        var bounded = opts;
+        bounded.storage_limit = 16;
+        source = ShortReader.init(&buf, bytes, 37);
+        try std.testing.expectError(error.TemporaryStorageLimit, decode(a, &source.interface, bounded, probe.sink()));
+        var stats: codecs.aac.ReplayStats = .{};
+        bounded.storage_limit = bytes.len;
+        bounded.stats = &stats;
+        probe.frames = 0;
+        source = ShortReader.init(&buf, bytes, 97);
+        _ = try decode(a, &source.interface, bounded, probe.sink());
+        try std.testing.expect(stats.stored_bytes > 16 and stats.stored_bytes <= bytes.len);
+        if (std.mem.eql(u8, bytes, @embedFile("fixtures/tone.m4a"))) try std.testing.expectEqual(1, stats.reads);
         const index = std.mem.indexOf(u8, bytes, "moov").? - 4;
         for ([_]usize{ index / 2, index + 14 }) |cut| {
             source = ShortReader.init(&buf, bytes[0..cut], 71);
@@ -1270,6 +1282,10 @@ test "late MP4 preserves offsets across multiple media boxes under a fixed memor
     defer a.free(path);
     _ = try codecs.aac.decodeM4aPipe(fixed.allocator(), &source.interface, .{ .io = io_context, .temp_dir = path }, probe.sink());
     try std.testing.expectEqual(owned.totalSamples(), probe.frames);
+    // The second mdat header lies between two saved payloads.
+    std.mem.writeInt(u32, encoded[table + 12 ..][0..4], @intCast(start + extra), .big);
+    source = ShortReader.init(&buf, encoded, 4093);
+    try std.testing.expectError(error.TruncatedData, codecs.aac.decodeM4aPipe(a, &source.interface, .{ .io = io_context, .temp_dir = path }, probe.sink()));
     var iter = tmp.dir.iterate();
     try std.testing.expect(try iter.next(io_context) == null);
 }
