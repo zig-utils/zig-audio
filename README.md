@@ -18,10 +18,12 @@ High-performance, zero-dependency pure-Zig audio codec, DSP, FFT, resampler, and
 Call `audio.decodeCompressedReader(allocator, &reader.interface, sink)` for
 a forward-only source. Use a buffered `std.Io.Reader` with at least 12 bytes
 of capacity. The reader can deliver arbitrarily short reads. It consumes
-FLAC, MP3, ADTS AAC, Ogg Opus or Vorbis, WebM with unlaced Opus blocks, and
+FLAC, MP3, ADTS AAC, Ogg Opus or Vorbis, WebM with laced or unlaced Opus blocks, and
 fast-start or fragmented MP4 with forward-ordered audio. No total byte limit
-applies. Individual Ogg packets, MP4 indexes and MP4 access units are limited
-to 16 MiB each. WebM track entries and Opus blocks are limited to 1 MiB each.
+applies. Set `PcmSink.track_id` to select an MP4 or WebM track. By default
+the first supported audio track is used. Seekable MP4 inputs page sample tables
+from the source. Individual Ogg packets, retained forward-only MP4 indexes,
+fragment headers and MP4 access units are limited to 16 MiB each. WebM track entries and Opus blocks are limited to 1 MiB each.
 The forward-only reader returns `error.SeekRequired` for a trailing MP4 index
 or a backward offset.
 

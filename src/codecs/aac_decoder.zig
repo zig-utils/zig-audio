@@ -1154,6 +1154,7 @@ fn decodeRawTo(allocator: Allocator, sample_rate: u32, channels: u8, frames: any
     const silence: [MAX_CHANNELS * FRAME_LEN_LONG]f32 = @splat(0);
 
     while (try frames.next()) |pkt| {
+        if (@TypeOf(frames) == *Mp4Iterator) try frames.before(format, sink, FRAME_LEN_LONG);
         decoded_frames += 1;
         const raw = stripAdtsIfExact(pkt);
         const n_ch = decoder.decodeRawBlock(raw, &ch_bufs) catch |e| {
@@ -1396,10 +1397,37 @@ const Mp4Iterator = struct {
     left: usize = 0,
     offset: usize = 0,
 
+    fn before(self: *Mp4Iterator, format: pcm_output.Format, sink: pcm_output.Sink, n: usize) !void {
+        const stream = self.stream orelse return;
+        if (!stream.fragmented) return;
+        if (!stream.in_fragment) {
+            stream.ordinary_frames = try math.add(u64, stream.ordinary_frames, n);
+            return;
+        }
+        if (stream.gap == 0) return;
+        const scale = self.track.timescale;
+        if (scale == 0) return AudioError.InvalidHeader;
+        var left = (@as(u128, stream.gap) * format.sample_rate + scale / 2) / scale;
+        stream.gap = 0;
+        const zero: [4096]f32 = @splat(0);
+        while (left > 0) {
+            const frames: usize = @intCast(@min(left, zero.len / format.channels));
+            try sink.write(zero[0 .. frames * format.channels], format);
+            left -= frames;
+        }
+    }
+
     fn next(self: *Mp4Iterator) !?[]const u8 {
         const t = self.track;
         if (self.sample >= t.sample_count) {
-            if (self.stream) |stream| if (stream.fragmented or t.sample_count == 0) return stream.fragmentPacket(t.id);
+            if (self.stream) |stream| if (stream.fragmented or t.sample_count == 0) {
+                if (!stream.in_fragment) {
+                    if (t.sample_rate == 0) return AudioError.InvalidHeader;
+                    stream.clock = @intCast(@as(u128, stream.ordinary_frames) * t.timescale / t.sample_rate);
+                    stream.in_fragment = true;
+                }
+                return stream.fragmentPacket(t.id);
+            };
             return null;
         }
         if (self.left == 0) {
@@ -1424,6 +1452,18 @@ const Mp4Iterator = struct {
         const count = if (self.pcm and t.uniform_sample_size != 0) @min(self.left, t.sample_count - self.sample, @max(1, 65536 / size)) else 1;
         const n = count * size;
         if (n > math.maxInt(usize) - self.offset) return AudioError.TruncatedData;
+        if (self.data.len == 0 and self.stream.?.fragmented) {
+            const stream = self.stream.?;
+            // Do not interpret another track's tail in this mdat as a box header.
+            while (self.offset >= stream.position and self.offset >= stream.media_end) {
+                if (stream.media_end != 0) try stream.skipTo(stream.media_end);
+                const b = try stream.box();
+                if (std.mem.eql(u8, &b.kind, "mdat")) stream.media_end = b.end else {
+                    stream.media_end = 0;
+                    try stream.skipTo(b.end);
+                }
+            }
+        }
         const bytes = if (self.data.len == 0) try self.stream.?.readAt(self.offset, n) else blk: {
             if (self.offset + n > self.data.len) return AudioError.TruncatedData;
             break :blk self.data[self.offset..][0..n];
@@ -2078,6 +2118,7 @@ fn decodeAlacFrames(
             channel += elem_ch;
         }
         if (channel != cfg.channels) return AudioError.InvalidFrameData;
+        try frames.before(format, sink, frame_samples);
         try sink.write(interleaved[0 .. frame_samples * cfg.channels], format);
     }
     return format;
@@ -2101,6 +2142,11 @@ fn decodeMp4Pcm(codec: Mp4Codec, sample_rate: u32, channels: u8, chunks: *Mp4Ite
     while (try chunks.next()) |chunk| {
         if (chunk.len % bps != 0) return AudioError.InvalidFrameData;
         const count = chunk.len / bps;
+        if (chunks.stream != null and chunks.stream.?.gap != 0 and used != 0) {
+            try sink.write(samples[0..used], format);
+            used = 0;
+        }
+        try chunks.before(format, sink, count / channels);
         var pos: usize = 0;
         for (0..count) |_| {
             const sample: f32 = switch (codec) {
@@ -2287,6 +2333,7 @@ fn decodeTrack(allocator: Allocator, track: Mp4AudioTrack, data: []const u8, str
         else => false,
     };
 
+    if (stream) |st| st.track = &track;
     var frames = Mp4Iterator{ .stream = stream, .data = data, .track = &track, .pcm = is_pcm };
     if (is_pcm) return decodeMp4Pcm(track.codec, track.sample_rate, track.channels, &frames, sink);
     if (track.codec == .alac) {
@@ -2439,7 +2486,14 @@ const Mp4Stream = struct {
     packet: std.ArrayList(u8) = .empty,
     fragment: std.ArrayList(u8) = .empty,
     fragmented: bool = false,
-    default_size: u32 = 0,
+    track: ?*const Mp4AudioTrack = null,
+    mvex: []const u8 = &.{},
+    in_fragment: bool = false,
+    ordinary_frames: u64 = 0,
+    clock: u64 = 0,
+    gap: u64 = 0,
+    duration: u32 = 0,
+    explicit_duration: bool = false,
     media_end: u64 = 0,
     runs: []const u8 = &.{},
     base: u64 = 0,
@@ -2644,24 +2698,31 @@ const Mp4Stream = struct {
         return null;
     }
 
-    fn defaults(self: *Mp4Stream, movie: []const u8, track_id: u32) void {
-        const mvex = child(movie, "mvex") orelse return;
+    fn defaults(self: *Mp4Stream, movie: []const u8, _: u32) void {
+        self.mvex = child(movie, "mvex") orelse return;
         self.fragmented = true;
+    }
+
+    const Defaults = struct { size: u32 = 0, duration: u32 = 0, description: u32 = 1 };
+    fn lookup(self: *Mp4Stream, id: u32) Defaults {
         var pos: usize = 0;
-        while (readMp4Box(mvex, pos, mvex.len)) |b| {
+        while (readMp4Box(self.mvex, pos, self.mvex.len)) |b| {
             pos = b.box_end;
             if (!std.mem.eql(u8, &b.box_type, "trex")) continue;
-            const d = mvex[b.data_start..b.box_end];
-            if (d.len >= 24 and std.mem.readInt(u32, d[4..8], .big) == track_id) {
-                self.default_size = std.mem.readInt(u32, d[16..20], .big);
-                return;
-            }
+            const d = self.mvex[b.data_start..b.box_end];
+            if (d.len >= 24 and std.mem.readInt(u32, d[4..8], .big) == id) return .{
+                .description = std.mem.readInt(u32, d[8..12], .big),
+                .duration = std.mem.readInt(u32, d[12..16], .big),
+                .size = std.mem.readInt(u32, d[16..20], .big),
+            };
         }
+        return .{};
     }
 
     fn findRuns(self: *Mp4Stream, moof: Box, track_id: u32) !void {
         try self.readIndex(moof.end, &self.fragment);
         const data = self.fragment.items;
+        var previous_end = moof.start;
         var pos: usize = 0;
         while (readMp4Box(data, pos, data.len)) |b| {
             pos = b.box_end;
@@ -2671,13 +2732,36 @@ const Mp4Stream = struct {
             var r = std.Io.Reader.fixed(tfhd);
             if (tfhd.len < 8) return AudioError.InvalidHeader;
             const flags = try r.takeInt(u32, .big);
-            if (try r.takeInt(u32, .big) != track_id) continue;
-            self.base = if (flags & 1 != 0) try r.takeInt(u64, .big) else moof.start;
-            if (flags & 2 != 0) try r.discardAll(4);
-            if (flags & 8 != 0) try r.discardAll(4);
-            self.sample_size = if (flags & 16 != 0) try r.takeInt(u32, .big) else self.default_size;
+            const id = try r.takeInt(u32, .big);
+            const def = self.lookup(id);
+            self.base = if (flags & 1 != 0) try r.takeInt(u64, .big) else if (flags & 0x20000 != 0) moof.start else previous_end;
+            const desc = if (flags & 2 != 0) try r.takeInt(u32, .big) else def.description;
+            self.duration = if (flags & 8 != 0) try r.takeInt(u32, .big) else def.duration;
+            self.sample_size = if (flags & 16 != 0) try r.takeInt(u32, .big) else def.size;
             self.runs = traf;
-            self.offset = 0;
+            self.offset = self.base;
+            if (id != track_id) {
+                // A following traf may inherit the end of this track's data.
+                while (try self.nextRun()) {
+                    if (self.size_at) |at| {
+                        for (0..self.remaining) |i| {
+                            const n = std.mem.readInt(u32, self.entries[i * self.stride + at ..][0..4], .big);
+                            self.offset = try math.add(u64, self.offset, n);
+                        }
+                    } else self.offset = try math.add(u64, self.offset, @as(u64, self.sample_size) * self.remaining);
+                    self.remaining = 0;
+                }
+                previous_end = self.offset;
+                continue;
+            }
+            if (self.track) |track| try track.checkDescription(desc);
+            if (child(traf, "tfdt")) |d| {
+                if (d.len < 8 or d[0] > 1 or (d[0] == 1 and d.len < 12)) return AudioError.InvalidHeader;
+                const t: u64 = if (d[0] == 1) std.mem.readInt(u64, d[4..12], .big) else std.mem.readInt(u32, d[4..8], .big);
+                if (t < self.clock) return error.UnsupportedTimeline;
+                self.gap = t - self.clock;
+                self.clock = t;
+            }
             return;
         }
     }
@@ -2694,9 +2778,10 @@ const Mp4Stream = struct {
             if (flags & 1 != 0) {
                 const delta = try r.takeInt(i32, .big);
                 self.offset = std.math.cast(u64, @as(i128, self.base) + delta) orelse return AudioError.InvalidHeader;
-            } else if (self.offset == 0) self.offset = self.position;
+            }
             if (flags & 4 != 0) try r.discardAll(4);
             self.stride = @as(usize, @popCount(flags & 0xf00)) * 4;
+            self.explicit_duration = flags & 0x100 != 0;
             self.size_at = if (flags & 0x200 != 0) (if (flags & 0x100 != 0) @as(usize, 4) else 0) else null;
             self.entries = r.buffered();
             if (self.stride != 0 and self.remaining > self.entries.len / self.stride) return AudioError.TruncatedData;
@@ -2728,6 +2813,9 @@ const Mp4Stream = struct {
         }
         const size = if (self.size_at) |at| std.mem.readInt(u32, self.entries[at..][0..4], .big) else self.sample_size;
         if (self.offset > self.media_end or size > self.media_end - self.offset) return AudioError.TruncatedData;
+        const duration = if (self.explicit_duration) std.mem.readInt(u32, self.entries[0..4], .big) else self.duration;
+        if (duration == 0) return error.UnsupportedTimeline;
+        self.clock = try math.add(u64, self.clock, duration);
         const bytes = try self.readAt(self.offset, size);
         self.entries = self.entries[self.stride..];
         self.offset += size;
@@ -2846,4 +2934,34 @@ test "seekable table pages cross boundaries without disturbing the media cursor"
     try std.testing.expectEqual(0, try table.int(u32, 0, &page));
     try std.testing.expectEqual(998, try table.int(u32, 4094, &page));
     try std.testing.expectEqual(0, reader.logicalPos());
+}
+
+test "fragment decode-time gaps insert silence before the next packet" {
+    const a = std.testing.allocator;
+    const original = @embedFile("../fixtures/tone.fragmented.m4a");
+    const bytes = try a.dupe(u8, original);
+    defer a.free(bytes);
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, bytes, pos, "tfdt")) |at| {
+        pos = at + 16;
+        const t = std.mem.readInt(u64, bytes[at + 8 ..][0..8], .big);
+        if (t > 0) std.mem.writeInt(u64, bytes[at + 8 ..][0..8], t + 4800, .big);
+    }
+    var base = try decodeM4a(a, original);
+    defer base.deinit();
+    var gap = try decodeM4a(a, bytes);
+    defer gap.deinit();
+    try std.testing.expectEqual(base.num_samples + 4800, gap.num_samples);
+    const stride = @as(usize, 4) * base.channels;
+    try std.testing.expect(std.mem.allEqual(u8, gap.data[4096 * stride .. 8896 * stride], 0));
+}
+
+test "implicit second traf starts at the end of the preceding track" {
+    const bytes = "\x00\x00\x00\x6c\x6d\x6f\x6f\x66\x00\x00\x00\x34\x74\x72\x61\x66\x00\x00\x00\x18\x74\x66\x68\x64\x00\x02\x00\x18\x00\x00\x00\x02\x00\x00\x04\x00\x00\x00\x00\x03\x00\x00\x00\x14\x74\x72\x75\x6e\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x74\x00\x00\x00\x30\x74\x72\x61\x66\x00\x00\x00\x18\x74\x66\x68\x64\x00\x00\x00\x18\x00\x00\x00\x01\x00\x00\x04\x00\x00\x00\x00\x02\x00\x00\x00\x10\x74\x72\x75\x6e\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x0d\x6d\x64\x61\x74\x78\x79\x7a\x75\x76";
+    var input = std.Io.Reader.fixed(bytes);
+    const a = std.testing.allocator;
+    var stream = Mp4Stream{ .a = a, .input = &input };
+    defer stream.packet.deinit(a);
+    defer stream.fragment.deinit(a);
+    try std.testing.expectEqualSlices(u8, "uv", (try stream.fragmentPacket(1)).?);
 }
