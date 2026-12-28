@@ -403,7 +403,7 @@ pub fn decodeCompressedReader(allocator: std.mem.Allocator, input: *std.Io.Reade
         .flac => flac.decodeReader(allocator, input, sink),
         .ogg, .opus => ogg.decodeLinks(allocator, input, sink, true),
         .webm => blk: {
-            var blocks = matroska.OpusBlocks{ .input = input, .allocator = allocator };
+            var blocks = matroska.OpusBlocks{ .input = input, .allocator = allocator, .selected = sink.track_id };
             defer blocks.deinit();
             try blocks.findTrack();
             break :blk codecs.opus.decodePacketsTo(allocator, blocks.channels, .{ .skip = blocks.skip }, blocks.gain, &blocks, sink);

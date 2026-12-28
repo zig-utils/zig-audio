@@ -497,6 +497,7 @@ pub const OpusBlocks = struct {
     allocator: Allocator,
     buffer: std.ArrayList(u8) = .empty,
     track: u64 = 0,
+    selected: ?u64 = null,
     channels: u8 = 0,
     skip: usize = 0,
     gain: f32 = 1,
@@ -579,10 +580,10 @@ pub const OpusBlocks = struct {
                 else => {},
             }
         }
-        if (!opus) return;
+        if (!opus or (self.selected != null and self.selected.? != number)) return;
         if (number == 0) return AudioError.InvalidHeader;
         const head = try @import("opus.zig").OpusHead.parse(config orelse return AudioError.InvalidHeader);
-        if (@backingInt(head.mapping_family) > 1) return AudioError.UnsupportedFormat;
+        if (@backingInt(head.mapping_family) > 1 or head.channels > 2) return;
         self.track = number;
         self.channels = head.channels;
         self.skip = if (delay) |ns| std.math.cast(usize, try frames(ns)) orelse return AudioError.InvalidHeader else head.pre_skip;

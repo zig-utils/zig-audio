@@ -7,6 +7,9 @@ pub const Format = struct { sample_rate: u32, channels: u8 };
 
 /// Samples are borrowed until the callback returns. Returning an error stops decoding.
 pub const Sink = struct {
+    /// Container track ID (MP4 track_ID or Matroska TrackNumber).
+    /// Null selects the first supported audio track.
+    track_id: ?u64 = null,
     context: *anyopaque,
     writeFn: *const fn (*anyopaque, []const f32, Format) anyerror!void,
 
